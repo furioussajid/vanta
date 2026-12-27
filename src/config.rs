@@ -192,6 +192,8 @@ impl Default for Config {
 
 pub const OVERLAY_ITEMS: &[&str] = &["1% low", "Frame graph", "CPU", "GPU", "RAM", "VRAM", "Delay", "Ping", "Limit"];
 
+/// Settings that only make sense on the computer they were made on.
+const LOCAL: &[&str] = &["phone_token", "phone_port", "gemini_key", "last_game", "clips_dir", "pinned", "manual_games", "removed_games", "starts", "own_times", "launchers", "own_launchers", "autostart"];
 impl Config {
     pub fn shows(&self, item: &str) -> bool { !self.overlay_hide.iter().any(|x| x == item) }
     pub fn region(&self) -> String {
@@ -204,6 +206,21 @@ impl Config {
     pub fn reset(&self) -> Self {
         let c = self.clone();
         Self { apps: c.apps, services: c.services, last_game: c.last_game, clips_dir: c.clips_dir, phone: c.phone, phone_port: c.phone_port, phone_token: c.phone_token, pinned: c.pinned, manual_games: c.manual_games, removed_games: c.removed_games, starts: c.starts, own_times: c.own_times, price_region: c.price_region, launchers: c.launchers, own_launchers: c.own_launchers, gemini_key: c.gemini_key, gemini_model: c.gemini_model, autostart: c.autostart, ..Self::default() }
+    }
+    /// The settings another computer can use. Secrets, folders and games stay behind.
+    pub fn portable(&self) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() { for k in LOCAL { o.remove(*k); } }
+        v
+    }
+    /// Takes over another computer's settings. What belongs to this one stays.
+    pub fn adopt(&self, other: &serde_json::Value) -> Option<Self> {
+        let mut v = serde_json::to_value(self).ok()?;
+        let o = v.as_object_mut()?;
+        for (k, x) in other.as_object()?.iter().filter(|(k, _)| !LOCAL.contains(&k.as_str())) { o.insert(k.clone(), x.clone()); }
+        let mut c: Self = serde_json::from_value(v).ok()?;
+        c.sanitize();
+        Some(c)
     }
     pub fn load() -> Self {
         let mut c: Config = load("config.json").unwrap_or_default();

@@ -50,6 +50,8 @@ impl<P: Pages> Runner<P> {
         let mut waited = Duration::ZERO;
         egui_winit::update_viewport_info(&mut o.info, &self.ctx, &o.window, false);
         let mut input: RawInput = o.state.take_egui_input(&o.window);
+        // A hidden window gets no keys from Windows, so tests leave their text in a file.
+        if let Some(mut f) = self.snap.clone() { f.push(".type"); if let Ok(t) = std::fs::read_to_string(&f) { let _ = std::fs::remove_file(&f); input.events.push(egui::Event::Text(t)); } }
         input.viewports.insert(ViewportId::ROOT, o.info.clone());
         let closing = o.info.events.contains(&ViewportEvent::Close);
         o.info.events.clear();

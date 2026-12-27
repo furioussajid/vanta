@@ -12,7 +12,7 @@ impl App {
         match self.page {
             Page::Play => {}, Page::Mode => self.mode(ui, t), Page::Library => self.library(ui, t, d), Page::Past => self.past(ui, t, d), Page::Live => self.live(ui, t, d), Page::Boost => self.boost(ui, t, d), Page::Overlay => self.overlay(ui, t, d),
             Page::Benchmark => self.benchmark(ui, t, d), Page::Reports => self.reports(ui, t, d), Page::Network => self.network(ui, t, d), Page::Replays => self.replays(ui, t, d),
-            Page::Phone => self.phone(ui, t, d), Page::Help => self.help(ui, t, d), Page::General => self.general(ui, t, d), Page::SetLook => self.look_settings(ui, t),
+            Page::Phone => self.phone(ui, t, d), Page::Help => self.help(ui, t, d), Page::General => self.general(ui, t, d), Page::Account => self.account_page(ui, t), Page::SetLook => self.look_settings(ui, t),
             Page::SetMode => {
                 self.mode(ui, t);
                 t.section(ui, "Apps and services", "What closes while you play.", |ui| {

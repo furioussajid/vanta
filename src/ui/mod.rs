@@ -1,4 +1,5 @@
 //! The main window. A separate process, so closing it frees all its memory.
+mod account;
 mod art;
 mod game;
 mod info;
@@ -16,7 +17,7 @@ use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-pub enum Page { Play, Boost, Mode, Library, Past, Live, Overlay, Benchmark, Reports, Network, Replays, Help, Phone, General, SetLook, SetMode, SetOverlay, SetReplays, SetGames, SetKeys, SetMore }
+pub enum Page { Play, Boost, Mode, Library, Past, Live, Overlay, Benchmark, Reports, Network, Replays, Help, Phone, General, SetLook, SetMode, SetOverlay, SetReplays, SetGames, SetKeys, SetMore, Account }
 /// Every feature keeps its own settings beside it. The last place is the gear, which has all of them.
 const NAV: &[(&str, &[(Page, &str)])] = &[
     ("Home", &[(Page::Play, "Home"), (Page::Boost, "Apps to close"), (Page::Mode, "Gaming mode options")]),
@@ -25,7 +26,7 @@ const NAV: &[(&str, &[(Page, &str)])] = &[
     ("Replays", &[(Page::Replays, "Replays")]),
     ("AI help", &[(Page::Help, "AI help")]),
     ("Phone", &[(Page::Phone, "Phone")]),
-    ("Settings", &[(Page::General, "General"), (Page::SetLook, "Look and sound"), (Page::SetMode, "Gaming mode"), (Page::SetOverlay, "Overlay settings"), (Page::SetReplays, "Recording"), (Page::SetGames, "Games and artwork"), (Page::SetKeys, "Hotkeys"), (Page::SetMore, "Phone and AI")]),
+    ("Settings", &[(Page::General, "General"), (Page::Account, "Account"), (Page::SetLook, "Look and sound"), (Page::SetMode, "Gaming mode"), (Page::SetOverlay, "Overlay settings"), (Page::SetReplays, "Recording"), (Page::SetGames, "Games and artwork"), (Page::SetKeys, "Hotkeys"), (Page::SetMore, "Phone and AI")]),
 ];
 
 #[derive(Default)]
@@ -74,7 +75,7 @@ pub struct App {
     pub chat: Arc<Mutex<Vec<(bool, String)>>>, pub asking: Arc<AtomicBool>, pub question: String, pub osd: Option<(TextureHandle, Instant)>, pub osd_fonts: Option<(ab_glyph::FontVec, ab_glyph::FontVec)>, pub more: bool,
     pub search: String, pub key: String, pub url: (String, String), pub report: Option<String>, pub compare: Option<String>, pub ask_delete: Option<String>,
     pub launchers: Vec<Game>, pub picker: Option<pages::Picker>, pub options: Option<String>, pub pick_for: pages::PickFor, pub rec: Option<usize>, pub ask_reset: bool,
-    pub shelf: Shelf, pub infos: info::Infos, pub stage: game::Stage, pub pics: media::Pics, pub open: Option<String>, pub sort: pages::Sort,
+    pub account: account::Form, pub shelf: Shelf, pub infos: info::Infos, pub stage: game::Stage, pub pics: media::Pics, pub open: Option<String>, pub sort: pages::Sort,
 }
 
 pub fn run() {
@@ -110,7 +111,7 @@ impl App {
             fx: Default::default(), art: art::Art::new(ctx), picked: Default::default(), fast,
             hero: None, old_hero: None, chat: Default::default(), asking: Default::default(), question: String::new(), osd: None, osd_fonts: None, more: false,
             search: String::new(), key: String::new(), url: Default::default(), report: None, compare: None, ask_delete: None, launchers: crate::library::launchers(), picker: None, options: None, pick_for: pages::PickFor::Game, rec: None, ask_reset: false,
-            shelf: Shelf::default(), infos: Default::default(), stage: Default::default(), pics: Default::default(), open: None, sort: pages::Sort::Recent }
+            account: Default::default(), shelf: Shelf::default(), infos: Default::default(), stage: Default::default(), pics: Default::default(), open: None, sort: pages::Sort::Recent }
     }
     fn shelve(&mut self, d: &Data) {
         if self.page != Page::Past && self.open.is_none() { self.art.drop_past(); }
@@ -120,7 +121,7 @@ impl App {
         let mut past = h.all(&d.games);
         let stats: HashMap<String, Stats> = d.games.iter().chain(&past).map(|g| (g.id.clone(), h.stats(g, self.cfg.own_times.get(&g.id)))).collect();
         past.sort_by_key(|g| g.name.to_lowercase());
-        art::know(d.games.iter().chain(&past).filter_map(|g| h.record(g).map(|p| (g.id.clone(), art::Known { key: p.key.clone(), cover: p.cover.clone(), wide: p.wide.clone(), steam: p.steam.clone() }))).collect());
+        art::know(d.games.iter().chain(&past).filter_map(|g| h.art(g).map(|(key, cover, wide, steam)| (g.id.clone(), art::Known { key, cover, wide, steam }))).collect());
         self.shelf = Shelf { games: d.games.clone(), typed: self.cfg.own_times.clone(), from: h, stats, past };
     }
     fn leave_game(&mut self) { self.open = None; self.options = None; self.picker = None; }

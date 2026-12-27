@@ -1,6 +1,6 @@
 //! Play time and last played dates: GOG Galaxy's records, Steam's own counter and our own log.
 //! Galaxy's database is only ever read.
-use crate::{config::{self, OwnTime}, epic, library::{self, Game}, win};
+use crate::{cloud::{self, Entry}, config::{self, OwnTime}, epic, library::{self, Game}, win};
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,11 +27,12 @@ pub struct Played {
 }
 
 #[derive(Default, Debug)]
-pub struct History { pub past: Vec<Past>, pub played: Vec<Played>, epic: HashMap<String, u64>, steam: HashMap<String, (u32, i64)> }
+pub struct History { pub past: Vec<Past>, pub played: Vec<Played>, epic: HashMap<String, u64>, steam: HashMap<String, (u32, i64)>, /// What other computers of the same account know.
+    away: Vec<Entry> }
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct Stats { pub minutes: u32, pub last: i64, pub sessions: u32, pub galaxy: bool, pub steam: bool, pub own: bool, pub epic: bool, pub typed: bool }
+pub struct Stats { pub minutes: u32, pub last: i64, pub sessions: u32, pub galaxy: bool, pub steam: bool, pub own: bool, pub epic: bool, pub typed: bool, pub away: bool }
 impl Stats {
-    pub fn source(&self) -> &'static str { if self.typed { "set by you" } else if self.epic { "Epic Games" } else if self.steam { "Steam" } else if self.galaxy { "GOG Galaxy" } else if self.own { "counted by Vanta" } else { "" } }
+    pub fn source(&self) -> &'static str { if self.typed { "set by you" } else if self.away { "from your account" } else if self.epic { "Epic Games" } else if self.steam { "Steam" } else if self.galaxy { "GOG Galaxy" } else if self.own { "counted by Vanta" } else { "" } }
 }
 
 // ---- Galaxy ----------------------------------------------------------------
@@ -187,19 +188,29 @@ fn record<'a>(past: &'a [Past], g: &Game) -> Option<&'a Past> {
 }
 
 impl History {
+    /// Everything known here, and what the other computers of the account sent.
     pub fn load() -> Self {
+        let mut h = Self::here();
+        if cloud::account().is_some() {
+            let me = cloud::this_computer();
+            for c in cloud::computers().into_iter().filter(|c| c.id != me) { h.away.extend(c.record.games); h.played.extend(c.record.sessions); }
+        }
+        h
+    }
+    /// Only this computer.
+    pub fn here() -> Self {
         let mut steam = HashMap::new();
         if let Some(root) = win::reg_string(false, r"Software\Valve\Steam", "SteamPath") {
             for u in fs::read_dir(Path::new(&root).join("userdata")).into_iter().flatten().flatten() {
                 if let Ok(b) = fs::read(u.path().join(r"config\localconfig.vdf")) { steam_times(&String::from_utf8_lossy(&b), &mut steam); }
             }
         }
-        Self { past: galaxy(&galaxy_file()).unwrap_or_default(), played: log(), epic: epic::times().all, steam }
+        Self { past: galaxy(&galaxy_file()).unwrap_or_default(), played: log(), epic: epic::times().all, steam, away: vec![] }
     }
     /// Changes whenever something was played or the log grew.
     pub fn stamp() -> Vec<Option<SystemTime>> {
         let db = galaxy_file();
-        [db.clone(), PathBuf::from(format!("{}-wal", db.display())), config::data_dir().join(LOG), config::data_dir().join(epic::TIMES)].iter().map(|p| fs::metadata(p).ok()?.modified().ok()).collect()
+        [db.clone(), PathBuf::from(format!("{}-wal", db.display())), config::data_dir().join(LOG), config::data_dir().join(epic::TIMES), config::data_dir().join(cloud::CACHE)].iter().map(|p| fs::metadata(p).ok()?.modified().ok()).collect()
     }
     pub fn record(&self, g: &Game) -> Option<&Past> {
         match g.id.strip_prefix("Past:") { Some(k) => self.past.iter().find(|p| p.key == k), None => record(&self.past, g) }
@@ -210,20 +221,40 @@ impl History {
         v.sort_by_key(|p| -p.start);
         v
     }
+    fn away(&self, g: &Game) -> impl Iterator<Item = &Entry> { let id = g.id.strip_prefix("Past:").unwrap_or(&g.id).to_string(); let name = g.name.clone(); self.away.iter().filter(move |e| e.id == id || library::same_game(&e.name, &name)) }
+    /// Pictures and store number: Galaxy's, else what another computer knew.
+    pub fn art(&self, g: &Game) -> Option<(String, String, String, String)> {
+        self.record(g).map(|p| (p.key.clone(), p.cover.clone(), p.wide.clone(), p.steam.clone())).or_else(|| self.away(g).find(|e| !e.cover.is_empty() || !e.steam.is_empty()).map(|e| (String::new(), e.cover.clone(), e.wide.clone(), e.steam.clone())))
+    }
+    /// Minutes counted by the shops here: Steam, then Epic.
+    fn shops(&self, g: &Game) -> ((u32, i64), u32) {
+        (g.id.strip_prefix("Steam:").and_then(|n| self.steam.get(n)).copied().unwrap_or_default(), g.id.strip_prefix("Epic:").and_then(|n| self.epic.get(n)).map_or(0, |s| (s / 60) as u32))
+    }
     pub fn stats(&self, g: &Game, typed: Option<&OwnTime>) -> Stats {
         let (rec, own) = (self.record(g), self.sessions(g));
-        let steam = g.id.strip_prefix("Steam:").and_then(|n| self.steam.get(n)).copied().unwrap_or_default();
-        let epic = g.id.strip_prefix("Epic:").and_then(|n| self.epic.get(n)).map_or(0, |s| (s / 60) as u32);
-        let galaxy = rec.map_or(0, |r| r.minutes);
+        let (steam, epic) = self.shops(g);
+        // A shop and Galaxy count for the whole account, so the highest number holds all of it.
+        let (far_store, far_galaxy, far_last) = self.away(g).fold((0, 0, 0), |a, e| (a.0.max(e.store), a.1.max(e.galaxy), a.2.max(e.last)));
+        let typed = self.away(g).filter_map(|e| e.typed.as_ref()).chain(typed).max_by_key(|t| t.at);
+        let near = rec.map_or(0, |r| r.minutes);
+        let galaxy = near.max(far_galaxy);
         let extra = own.iter().filter(|p| !p.counted).map(|p| p.secs).sum::<u32>() / 60;
-        let mut last = rec.map_or(0, |r| r.last).max(steam.1).max(own.first().map_or(0, |p| p.start + p.secs as i64));
+        let mut last = rec.map_or(0, |r| r.last).max(steam.1).max(far_last).max(own.first().map_or(0, |p| p.start + p.secs as i64));
         if last == 0 { last = unreal_last(&g.exe); }
         let base = Stats { last, sessions: own.len() as u32, ..Default::default() };
         // The store counts every start of its games, so its number already holds the others.
-        let store = steam.0.max(epic);
-        if store > 0 && store >= galaxy + extra { return Stats { minutes: store, steam: steam.0 >= epic, epic: epic > steam.0, ..base }; }
+        let store = steam.0.max(epic).max(far_store);
+        if store > 0 && store >= galaxy + extra { return Stats { minutes: store, steam: steam.0 == store, epic: epic == store && steam.0 < store, away: steam.0.max(epic) < store, ..base }; }
         if let Some(o) = typed { return Stats { minutes: o.minutes + own.iter().filter(|p| p.start >= o.at).map(|p| p.secs).sum::<u32>() / 60, typed: true, ..base }; }
-        Stats { minutes: galaxy + extra, galaxy: galaxy > 0, own: extra > 0, ..base }
+        Stats { minutes: galaxy + extra, galaxy: near > 0 && near == galaxy, away: near < galaxy, own: extra > 0, ..base }
+    }
+    /// What this computer tells the account. Sessions travel on their own.
+    pub fn entries(&self, games: &[Game], typed: &std::collections::BTreeMap<String, OwnTime>) -> Vec<Entry> {
+        self.all(games).iter().map(|g| {
+            let (steam, epic) = self.shops(g);
+            let r = self.record(g).cloned().unwrap_or_default();
+            Entry { id: g.id.strip_prefix("Past:").unwrap_or(&g.id).into(), name: g.name.clone(), store: steam.0.max(epic), galaxy: r.minutes, last: self.stats(g, None).last, typed: typed.get(&g.id).copied(), cover: r.cover, wide: r.wide, steam: g.id.strip_prefix("Steam:").map_or(r.steam, String::from) }
+        }).chain(games.iter().filter(|g| typed.contains_key(&g.id) && self.stats(g, None) == Stats::default() && self.record(g).is_none()).map(|g| Entry { id: g.id.clone(), name: g.name.clone(), typed: typed.get(&g.id).copied(), ..Default::default() })).collect()
     }
     /// Every game with a history: Galaxy's, and those only Vanta saw. Installed ones come as themselves.
     pub fn all(&self, games: &[Game]) -> Vec<Game> {
@@ -232,6 +263,8 @@ impl History {
         let here: Vec<&str> = games.iter().filter_map(|g| self.record(g)).map(|p| p.key.as_str()).collect();
         out.extend(self.past.iter().filter(|p| !here.contains(&p.key.as_str())).map(|p| away(&p.key, &p.name)));
         for p in &self.played { if !games.iter().any(|g| g.id == p.id) && !out.iter().any(|g| library::same_game(&g.name, &p.name)) { out.push(away(&p.id, &p.name)); } }
+        // Games that were only played on another computer.
+        for e in &self.away { let id = format!("Past:{}", e.id); if !games.iter().any(|g| g.id == e.id) && !out.iter().chain(games).any(|g| g.id == id || library::same_game(&g.name, &e.name)) { out.push(away(&e.id, &e.name)); } }
         out
     }
 }
@@ -318,7 +351,7 @@ mod tests {
         let p = |k: &str, n: &str, m, last, exe: &str| Past { key: k.into(), name: n.into(), minutes: m, last, exe: exe.into(), ..Default::default() };
         let s = |id: &str, n: &str, start, secs, counted| Played { id: id.into(), name: n.into(), start, secs, counted };
         let h = History { past: vec![p("g1", "The Witcher 3: Wild Hunt — Remastered", 100, 50, r"F:\W\w.exe"), p("g2", "God of War Ragnarök", 40, 70, ""), p("g3", "Raft", 0, 0, "")],
-            played: vec![s("Manual:w", "W", 1000, 1200, false), s("Manual:w", "W", 9000, 600, true), s("Manual:gone", "Old Game", 5, 120, false)], epic: HashMap::from([("Fortnite".into(), 108_000)]), steam: HashMap::from([("7".into(), (500, 80))]) };
+            played: vec![s("Manual:w", "W", 1000, 1200, false), s("Manual:w", "W", 9000, 600, true), s("Manual:gone", "Old Game", 5, 120, false)], epic: HashMap::from([("Fortnite".into(), 108_000)]), steam: HashMap::from([("7".into(), (500, 80))]), away: vec![] };
         let w = game("Manual:w", "W", r"f:\w\W.exe");
         assert_eq!(h.stats(&w, None), Stats { minutes: 120, last: 9600, sessions: 2, galaxy: true, own: true, ..Default::default() });
         assert_eq!(h.stats(&game("Steam:7", "Seven", ""), None).minutes, 500);
@@ -332,6 +365,24 @@ mod tests {
         assert_eq!(all.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["Manual:w", "Past:g2", "Past:g3", "Past:Manual:gone"]);
         assert_eq!(h.stats(&all[1], None).minutes, 40);
         assert_eq!(h.stats(&all[3], None).minutes, 2);
+    }
+    #[test]
+    fn computers_add_up() {
+        let e = |id: &str, n: &str| Entry { id: id.into(), name: n.into(), ..Default::default() };
+        let s = |id: &str, n: &str, start, secs| Played { id: id.into(), name: n.into(), start, secs, counted: false };
+        let h = History { played: vec![s("Manual:here", "Raft", 100, 3600), s("Manual:there", "Raft", 200, 7200), s("Epic:F", "Fort", 900, 600)], steam: HashMap::from([("7".into(), (500, 80))]),
+            away: vec![Entry { store: 520, last: 90, ..e("Steam:7", "Seven") }, Entry { galaxy: 30, ..e("Manual:there", "Raft") }, Entry { typed: Some(OwnTime { minutes: 1800, at: 500 }), ..e("Epic:F", "Fort") }, Entry { galaxy: 60, cover: "c".into(), ..e("generic_5", "Only There") }], ..Default::default() };
+        // The same Steam account on both: the higher number, not the sum.
+        let a = h.stats(&game("Steam:7", "Seven", ""), None);
+        assert_eq!((a.minutes, a.last, a.source()), (520, 90, "from your account"));
+        // Sessions of both computers, and Galaxy's count from the other one.
+        assert_eq!(h.stats(&game("Manual:here", "Raft", ""), None).minutes, 30 + 60 + 120);
+        // Typed on the other computer, played since.
+        assert_eq!(h.stats(&game("Epic:F", "Fort", ""), None).minutes, 1810);
+        let all = h.all(&[game("Manual:here", "Raft", "")]);
+        assert_eq!(all.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["Manual:here", "Past:Epic:F", "Past:Steam:7", "Past:generic_5"]);
+        assert_eq!(h.stats(&all[3], None).minutes, 60);
+        assert_eq!(h.art(&all[3]).unwrap().1, "c");
     }
     #[test]
     fn reads_steam_times() {

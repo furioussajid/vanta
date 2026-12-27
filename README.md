@@ -54,6 +54,10 @@ Games has two tabs, Installed and Previously played, and a page for each game. `
 
 The page of a game (`ui/game.rs`) shows facts gathered by `ui/info.rs`: description, genres and pictures from GOG's game database, price, Metacritic score and trailers from Steam, average play time and player opinion from SteamSpy (estimates), and one or two sentences from Wikipedia. Answers are kept for two weeks in `info`, prices for three hours. Trailers play through FFmpeg (`ui/media.rs`); YouTube ones open in the browser.
 
+Accounts (`cloud.rs`, `ui/account.rs`) use Google Firebase: Authentication for e-mail and password, Firestore for one record per computer at `users/<user>/computers/<computer>`. Each computer writes only its own record; `history.rs` adds the others up. Store and Galaxy times take the highest number, sessions are summed. Secrets, folders and games are left out of the saved settings (`LOCAL` in `config.rs`).
+
+To switch accounts on, make a Firebase project with e-mail and password sign-in and a Firestore database, publish `cloud/firestore.rules` there, and put the project's id and web API key in `cloud/project.json`. Both are public values; the rules protect the data. To test without a project, run `firebase emulators:start --project demo-vanta --only auth,firestore` with those rules and set `VANTA_CLOUD_TEST=<auth port>,<firestore port>`, then `cargo test --release two_computers -- --ignored`.
+
 To look at pages without a visible window, set `VANTA_SNAP` to a file: the window stays hidden and its picture is written there (width, height, then blue-green-red pixels).
 
 Versions are kept with git: one commit per change, and a tag (`v1`, `v2`) for each installed version. `git switch --detach v1` shows an old one, `git switch main` returns.

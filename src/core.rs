@@ -7,7 +7,7 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::{P
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Cmd {
-    Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit,
+    Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit, Sync,
     FlushDns, ReconnectWifi, Rescan, Setup, SetKey { key: String }, NewPhoneCode, Usb,
     DeleteReport { id: String }, DeleteClip { path: String },
     // Phone remote
@@ -162,6 +162,7 @@ impl Core {
                 spawn_self("--help-panel");
             }
             Cmd::ShowUi => spawn_self("--ui"),
+            Cmd::Sync => { let g = self.games.read().unwrap().clone(); crate::cloud::sync(&g, &self.config()); }
             Cmd::Quit => {
                 // Our windows close as soon as this file is gone. Putting apps back can take longer.
                 let _ = std::fs::remove_file(config::data_dir().join("runtime.json"));
@@ -307,6 +308,8 @@ impl Core {
             c.monitor();
         });
         let c = self.clone();
+        thread::spawn(move || c.keep_synced());
+        let c = self.clone();
         thread::spawn(move || {
             let mut m = network::Monitor::default();
             loop {
@@ -314,6 +317,21 @@ impl Core {
                 thread::sleep(Duration::from_secs(1));
             }
         });
+    }
+
+    /// Keeps the account up to date: soon after a game ends, a few minutes after a change, and once an hour.
+    fn keep_synced(self: &Arc<Self>) {
+        let (mut last, mut played, mut seen) = (None::<Instant>, false, None);
+        loop {
+            thread::sleep(Duration::from_secs(20));
+            if self.live.read().unwrap().game.is_some() { played = true; continue; }
+            if crate::cloud::account().is_none_or(|a| a.expired) { (last, played) = (None, false); continue; }
+            let age = last.map_or(u64::MAX, |l| l.elapsed().as_secs());
+            // A game's last session is marked as counted by Galaxy 20 seconds after it ends.
+            if played { thread::sleep(Duration::from_secs(20)); }
+            let state = || (history::History::stamp()[2..4].to_vec(), self.config().portable(), self.config().own_times);
+            if played || age > 3600 || age > 300 && seen.as_ref() != Some(&state()) { let _ = self.exec(Cmd::Sync); (last, played, seen) = (Some(Instant::now()), false, Some(state())); }
+        }
     }
 
     fn monitor(self: &Arc<Self>) {
