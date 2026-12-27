@@ -11,12 +11,12 @@ cargo test
 cargo build --release
 ```
 
-Then copy `target/release/vanta.exe` and `release/install.cmd` next to a `tools` folder. That folder, zipped, is what a release holds.
+Then make the installer with `target\release\vanta.exe --pack VantaSetup.exe`. It is Vanta itself with the packed `tools` folder attached (`setup.rs`, `ui/setup.rs`). The Windows SDK is needed for the icon (`build.rs`).
 
 - FFmpeg: [BtbN LGPL build](https://github.com/BtbN/FFmpeg-Builds), version 8.1. Newer builds need NVIDIA driver 610 or later.
 - PresentMon: 2.6.1 console build from [GameTechDev](https://github.com/GameTechDev/PresentMon).
 
-The two programs are not in this repository because of their size. They are in the `tools` folder of every release.
+The two programs are not in this repository because of their size. After installing a release they are in `%LOCALAPPDATA%\Programs\Vanta\tools`.
 
 ## How it is built
 

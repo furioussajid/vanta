@@ -38,14 +38,13 @@ The play times in these pictures are made up. Game artwork belongs to its owners
 
 You need 64-bit Windows 10 or 11.
 
-1. Download `Vanta-windows-x64.zip` from the [latest release](../../releases/latest).
-2. Right-click the file, choose **Extract All**, and open the extracted folder.
-3. Double-click `install.cmd`. Vanta is installed for your user, added to the Start menu and opened. No administrator rights are needed.
-4. In Vanta, press **Finish setup** once. Windows asks for permission one time. This step is needed for FPS, processor temperature, pausing services and the phone remote. The rest works without it.
+1. Download `VantaSetup.exe` from the [latest release](../../releases/latest).
+2. Open it, choose whether Vanta starts with Windows, and press **Install**. It is installed for your user and added to the Start menu. No administrator rights are needed.
+3. In Vanta, press **Finish setup** once. Windows asks for permission one time. This step is needed for FPS, processor temperature, pausing services and the phone remote. The rest works without it.
 
 Windows may show "Windows protected your PC", because Vanta is not signed with a paid certificate. Choose **More info**, then **Run anyway**, if you trust the download.
 
-To update, download the new release and run `install.cmd` again. Your settings stay.
+To update, open the newer `VantaSetup.exe`. Your settings stay. `VantaSetup.exe --quiet` does it without a window.
 
 To remove Vanta, open Windows Settings, Apps. Settings, reports and clips are kept in `%APPDATA%\Vanta` and `Videos\Vanta`; delete those folders if you do not want them.
 

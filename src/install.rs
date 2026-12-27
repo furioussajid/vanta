@@ -29,10 +29,16 @@ fn powershell(script: &str) -> Result<(), String> {
     let o = quiet("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &format!("$ErrorActionPreference='Stop'; {script}")]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("PowerShell failed").into()) }
 }
-const LINK: &str = "$l=Join-Path ([Environment]::GetFolderPath('Programs')) 'Vanta.lnk'";
+fn link(place: &str) -> String { format!("$l=Join-Path ([Environment]::GetFolderPath('{place}')) 'Vanta.lnk'") }
+
+fn shortcut(place: &str) -> Result<(), String> {
+    let q = |p: PathBuf| p.to_string_lossy().replace('\'', "''");
+    powershell(&format!("{}; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($l); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.IconLocation='{}'; $s.Description='Gaming mode, overlay and replays'; $s.Save()", link(place), q(dir().join("vanta.exe")), q(dir()), q(dir().join("vanta.ico"))))
+}
+pub fn desktop_shortcut() -> Result<(), String> { shortcut("Desktop") }
 
 /// Asks a running Vanta to quit, so apps and services are put back first.
-fn quit_running() {
+pub fn quit_running() {
     let Some(rt) = config::load::<serde_json::Value>("runtime.json") else { return };
     let _ = crate::assistant::agent(5).post(format!("http://127.0.0.1:{}/api/cmd", rt["port"])).header("X-Vanta", rt["token"].as_str().unwrap_or_default()).send_json(&core::Cmd::Quit);
     for _ in 0..150 { if !crate::tray::running() { break; } thread::sleep(Duration::from_millis(200)); }
@@ -51,21 +57,20 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
     fs::copy(from, to).map(|_| ()).map_err(|e| format!("Could not copy {}: {e}", from.display()))
 }
 
-fn put() -> Result<(), String> {
-    let (from, to) = (std::env::current_exe().map_err(|e| e.to_string())?, dir());
-    let tools = crate::frames::tool("ffmpeg.exe").ok_or("The tools folder is missing next to vanta.exe.")?;
+/// Copies the program `from` and the folder `tools` to their place and tells Windows about them.
+pub fn put(from: &Path, tools: &Path) -> Result<(), String> {
+    let to = dir();
     fs::create_dir_all(to.join("tools")).map_err(|e| e.to_string())?;
-    for f in fs::read_dir(tools.parent().unwrap()).map_err(|e| e.to_string())?.flatten().filter(|f| f.path().is_file()) {
+    for f in fs::read_dir(tools).map_err(|e| e.to_string())?.flatten().filter(|f| f.path().is_file()) {
         let t = to.join("tools").join(f.file_name());
         // FFmpeg is large and rarely changes.
         let same = |a: &Path, b: &Path| matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if a.len() == b.len());
         if !same(&f.path(), &t) { copy(&f.path(), &t)?; }
     }
     let exe = to.join("vanta.exe");
-    copy(&from, &exe)?;
+    copy(from, &exe)?;
     if let Some(i) = icon() { let _ = fs::write(to.join("vanta.ico"), i); }
-    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
-    powershell(&format!("{LINK}; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($l); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.IconLocation='{}'; $s.Description='Gaming mode, overlay and replays'; $s.Save()", q(&exe), q(&to), q(&to.join("vanta.ico"))))?;
+    shortcut("Programs")?;
     let kb = [exe.clone(), to.join("tools/ffmpeg.exe")].iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len() / 1024).sum::<u64>().to_string();
     for (n, kind, v) in [("DisplayName", "REG_SZ", "Vanta".to_string()), ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION").into()), ("Publisher", "REG_SZ", "Vanta".into()), ("DisplayIcon", "REG_SZ", to.join("vanta.ico").to_string_lossy().into()),
         ("InstallLocation", "REG_SZ", to.to_string_lossy().into()), ("UninstallString", "REG_SZ", format!("\"{}\" --uninstall", exe.display())), ("EstimatedSize", "REG_DWORD", kb), ("NoModify", "REG_DWORD", "1".into()), ("NoRepair", "REG_DWORD", "1".into())] {
@@ -80,7 +85,11 @@ fn put() -> Result<(), String> {
 /// `silent` leaves the window closed: only the tray part starts again.
 pub fn run(silent: bool) {
     quit_running();
-    match put() {
+    let done = std::env::current_exe().map_err(|e| e.to_string()).and_then(|me| {
+        let ffmpeg = crate::frames::tool("ffmpeg.exe").ok_or("The tools folder is missing next to vanta.exe.")?;
+        put(&me, ffmpeg.parent().unwrap())
+    });
+    match done {
         Ok(()) => { let _ = std::process::Command::new(dir().join("vanta.exe")).args(silent.then_some("--background")).current_dir(dir()).spawn(); }
         Err(e) => { message(&format!("Vanta could not be installed.\n\n{e}"), MB_ICONERROR); }
     }
@@ -97,7 +106,7 @@ pub fn remove() {
         if r.is_err() && message("The admin helper was not removed. Remove the rest anyway?", MB_YESNO | MB_ICONWARNING) != IDYES { return; }
     }
     core::set_autostart(false, &me);
-    let _ = powershell(&format!("{LINK}; if (Test-Path $l) {{ Remove-Item $l }}"));
+    for p in ["Programs", "Desktop"] { let _ = powershell(&format!("{}; if (Test-Path $l) {{ Remove-Item $l }}", link(p))); }
     let _ = quiet("reg").args(["delete", ENTRY, "/f"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     message("Vanta was removed.", MB_ICONINFORMATION);
     // A program cannot delete itself while it runs. Only our own files are named here.

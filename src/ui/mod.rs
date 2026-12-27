@@ -8,6 +8,7 @@ mod media;
 mod pages;
 mod play;
 mod raster;
+pub mod setup;
 mod window;
 use crate::{helper::{self, Service}, analysis::Report, config::{self, Config}, core::{Cmd, spawn_self}, gaming::RunningApp, history::{History, Stats}, library::Game, replay::Clip, state::Live, tray, win};
 use egui::*;
