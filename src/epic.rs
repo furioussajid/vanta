@@ -6,7 +6,6 @@ use serde_json::Value;
 use std::{collections::HashMap, fs, sync::Mutex};
 
 /// The public name and code of Epic's own launcher, the same ones Playnite and Heroic use.
-const CLIENT: &str = "34a02cf8f4414e29b15921876da36f9a";
 const BASIC: &str = "basic MzRhMDJjZjhmNDQxNGUyOWIxNTkyMTg3NmRhMzZmOWE6ZGFhZmJjY2M3Mzc3NDUwMzlkZmZlNTNkOTRmYzc2Y2Y=";
 const TOKEN: &str = "https://account-public-service-prod03.ol.epicgames.com/account/api/oauth/token";
 const PASS: &str = "epic.json";
@@ -57,43 +56,62 @@ pub fn update() {
     if let Err(Fail::Refused) = r { t.expired = true; let _ = config::save(TIMES, &t); }
 }
 
-/// The page Epic shows after signing in is a small piece of data with a one-time code.
+/// Epic ends a sign-in by sending the launcher to an address on this PC with a one-time code in it.
 fn code(text: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(text.trim()).ok()?;
-    v["authorizationCode"].as_str().filter(|c| c.len() >= 16 && c.chars().all(|c| c.is_ascii_alphanumeric())).map(String::from)
+    let rest = text.split_once("localhost/launcher/authorized?code=")?.1;
+    let c: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    (c.len() >= 16).then_some(c)
 }
+const START: &str = "https://www.epicgames.com/id/login?responseType=code";
 
 /// Its own small window, in its own process.
 pub fn sign_in() {
     use tao::{dpi::LogicalSize, event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilder}, platform::run_return::EventLoopExtRunReturn, window::WindowBuilder};
     let title = "Sign in to Epic Games";
     if let Some(h) = win::own_window(title) { unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h); } return; }
-    let done = format!("https://www.epicgames.com/id/api/redirect?clientId={CLIENT}&responseType=code");
-    let start = format!("https://www.epicgames.com/id/login?redirectUrl={}", crate::core::encode(&done));
+    // A half-finished earlier sign-in confuses Epic's page, so each one starts with an empty browser.
+    let folder = config::data_dir().join("webview-epic");
+    let _ = fs::remove_dir_all(&folder);
     let mut el = EventLoopBuilder::<String>::with_user_event().build();
-    let Ok(window) = WindowBuilder::new().with_title(title).with_visible(std::env::var_os("VANTA_SNAP").is_none()).with_inner_size(LogicalSize::new(580.0, 760.0)).build(&el) else { return };
-    let mut ctx = wry::WebContext::new(Some(config::data_dir().join("webview")));
-    let proxy = el.create_proxy();
-    let ours = |u: &str| u.starts_with("https://www.epicgames.com/id/api/redirect");
-    let view = wry::WebViewBuilder::new_with_web_context(&mut ctx).with_url(&start)
+    let shown = std::env::var_os("VANTA_SNAP").is_none();
+    let Ok(window) = WindowBuilder::new().with_title(title).with_visible(shown).with_inner_size(LogicalSize::new(580.0, 760.0)).build(&el) else { return };
+    let mut ctx = wry::WebContext::new(Some(folder.clone()));
+    let (to_code, to_page) = (el.create_proxy(), el.create_proxy());
+    let view = wry::WebViewBuilder::new_with_web_context(&mut ctx).with_url(START)
+        // Epic only hands out the code to its own launcher.
         .with_user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) EpicGamesLauncher")
-        .with_initialization_script("if (location.host === 'www.epicgames.com' && location.pathname === '/id/api/redirect') addEventListener('DOMContentLoaded', () => window.ipc.postMessage(document.body.innerText));")
-        .with_ipc_handler(move |r| if ours(&r.uri().to_string()) { let _ = proxy.send_event(r.into_body()); })
+        .with_navigation_handler(move |u| match u.strip_prefix("https://").and_then(|r| r.starts_with("localhost/").then(|| code(r)).flatten()) { Some(c) => { let _ = to_code.send_event(c); false } None => true })
+        // Sometimes the address is only written on the page.
+        .with_initialization_script("if (location.host === 'www.epicgames.com') { const t = setInterval(() => { const b = document.body && document.body.innerText; if (b && b.includes('localhost/launcher/authorized?code=')) { clearInterval(t); window.ipc.postMessage(b); } }, 400); }")
+        .with_ipc_handler(move |r| if r.uri().host() == Some("www.epicgames.com") && let Some(c) = code(r.body()) { let _ = to_page.send_event(c); })
         .build(&window);
-    let Ok(_view) = view else { return };
+    let Ok(view) = view else { return };
+    let mut used = false;
     el.run_return(|e, _, flow| {
         *flow = ControlFlow::Wait;
         match e {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *flow = ControlFlow::Exit,
-            Event::UserEvent(m) => if let Some(c) = code(&m) {
+            // A code works once.
+            Event::UserEvent(c) if !used => {
+                used = true;
                 window.set_visible(false);
                 let _ = fs::remove_file(config::data_dir().join(TIMES));
-                let _ = token(&format!("grant_type=authorization_code&code={c}&token_type=eg1")).and_then(|v| use_token(&v));
-                *flow = ControlFlow::Exit;
-            },
+                let text = match token(&format!("grant_type=authorization_code&code={c}&token_type=eg1")).and_then(|v| use_token(&v)) {
+                    Ok(()) => { *flow = ControlFlow::Exit; return; }
+                    Err(Fail::Refused) => "Epic did not accept the sign-in. Close this window and try again.",
+                    Err(Fail::Away) if signed_in() => "You are signed in, but Epic did not send the play times yet. Vanta tries again by itself.",
+                    Err(Fail::Away) => "Epic could not be reached. Close this window and try again later.",
+                };
+                let _ = view.load_html(&format!("<body style='background:#0d0e10;color:#eee;font:17px Segoe UI;padding:40px'>{text}</body>"));
+                window.set_visible(shown);
+            }
             _ => {}
         }
     });
+    // It holds a signed-in session. The browser lets go of its files a moment after it closes.
+    drop(view);
+    drop(ctx);
+    for _ in 0..25 { if fs::remove_dir_all(&folder).is_ok() || !folder.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(200)); }
 }
 
 #[cfg(test)]
@@ -101,9 +119,9 @@ mod tests {
     use super::*;
     #[test]
     fn reads_epics_answers() {
-        assert_eq!(code(r#"{"redirectUrl":"https://localhost/launcher/authorized?code=0123456789abcdef0123","authorizationCode":"0123456789abcdef0123","sid":null}"#).as_deref(), Some("0123456789abcdef0123"));
-        assert_eq!(code(r#"{"authorizationCode":null}"#), None);
-        assert_eq!(code(r#"{"authorizationCode":"a&b=0123456789abcdef"}"#), None);
+        assert_eq!(code("localhost/launcher/authorized?code=0123456789abcdef0123&state=").as_deref(), Some("0123456789abcdef0123"));
+        assert_eq!(code(r#"{"redirectUrl":"https://localhost/launcher/authorized?code=0123456789abcdef0123","sid":null}"#).as_deref(), Some("0123456789abcdef0123"));
+        assert_eq!(code(r#"{"redirectUrl":"https://localhost/launcher/authorized","authorizationCode":null}"#), None);
         let v = serde_json::json!([{ "accountId": "x", "artifactId": "Fortnite", "totalTime": 108_000 }, { "artifactId": "y" }]);
         assert_eq!(read(&v), HashMap::from([("Fortnite".to_string(), 108_000)]));
     }
