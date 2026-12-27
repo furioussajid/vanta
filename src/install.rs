@@ -36,6 +36,9 @@ fn quit_running() {
     let Some(rt) = config::load::<serde_json::Value>("runtime.json") else { return };
     let _ = crate::assistant::agent(5).post(format!("http://127.0.0.1:{}/api/cmd", rt["port"])).header("X-Vanta", rt["token"].as_str().unwrap_or_default()).send_json(&core::Cmd::Quit);
     for _ in 0..150 { if !crate::tray::running() { break; } thread::sleep(Duration::from_millis(200)); }
+    // Open windows notice it a little later, minimized ones last. The file cannot be written to while one is open.
+    let exe = dir().join("vanta.exe");
+    for _ in 0..75 { if !exe.exists() || fs::OpenOptions::new().write(true).open(&exe).is_ok() { break; } thread::sleep(Duration::from_millis(200)); }
 }
 
 fn copy(from: &Path, to: &Path) -> Result<(), String> {

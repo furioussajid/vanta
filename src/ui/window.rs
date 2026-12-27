@@ -107,7 +107,7 @@ impl<P: Pages> Runner<P> {
         self.last = Instant::now();
         // A large window or a busy processor gets fewer pictures instead of more load.
         self.gap = (begun.elapsed().saturating_sub(waited) * 2).clamp(Duration::from_millis(8), Duration::from_millis(33));
-        if closing && !stay { el.exit(); } else if o.info.events.contains(&ViewportEvent::Close) { o.window.request_redraw(); }
+        if closing && !stay { el.exit(); } else if o.info.events.contains(&ViewportEvent::Close) { self.next = Some(self.last); } // Windows never repaints a minimized window, so no redraw is asked for.
     }
 }
 
