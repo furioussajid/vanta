@@ -1,0 +1,5 @@
+# Build output, and large downloaded tools
+*.old
+/dist
+/target
+/tools/*.exe

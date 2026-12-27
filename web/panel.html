@@ -1,0 +1,46 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Vanta Help</title>
+<style>
+:root{--a:#00e5ff;--bg:#0b0a18;--card:#16142b;--line:#2b2850;--t:#eef4ff;--d:#a39bc9;--r:6px}
+body.Minimal{--bg:#121316;--card:#1b1c21;--line:#2b2d34;--t:#f0f1f4;--d:#9a9daa;--r:10px}
+body.Glass{--bg:#26304a;--card:#ffffff1a;--line:#ffffff38;--t:#fff;--d:#ced6e8;--r:16px}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--t);font:15px/1.5 "Segoe UI",sans-serif;display:flex;flex-direction:column;overflow:hidden}
+header{height:52px;flex:none;display:flex;align-items:center;gap:4px;padding:0 8px;border-bottom:1px solid var(--line)}
+button{font:inherit;color:var(--d);background:none;border:0;border-radius:var(--r);padding:7px 12px;cursor:pointer}
+button:hover{color:var(--t)}button:focus-visible,textarea:focus-visible{outline:2px solid var(--a);outline-offset:1px}
+header .on{color:var(--t);background:var(--card)}#grip{flex:1;align-self:stretch;cursor:grab;display:flex;align-items:center;justify-content:center;font-size:12px;line-height:1.2;text-align:center;color:var(--a);user-select:none}
+main{flex:1;min-height:0;display:flex;flex-direction:column;padding:16px;gap:12px}
+#log{flex:1;overflow:auto;display:flex;flex-direction:column;gap:12px}
+.q{align-self:flex-end;background:var(--card);padding:8px 12px;border-radius:var(--r);max-width:85%}
+.a{white-space:pre-wrap;overflow-wrap:anywhere}.err{color:#ff8b95}.hint{color:var(--d)}
+#shot{max-height:90px;border-radius:var(--r);border:1px solid var(--line);align-self:flex-start}
+textarea{width:100%;resize:none;font:inherit;color:var(--t);background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.row label{color:var(--d);flex:1;min-width:150px}
+.go{background:var(--a);color:#06121a;font-weight:600}.go:hover{color:#06121a;filter:brightness(1.1)}.go:disabled{opacity:.5}
+.line{border:1px solid var(--line)}input{accent-color:var(--a)}
+</style>
+<header><button id="tAsk" class="on">Ask AI</button><button id="tGpt">ChatGPT</button><button id="tYt">YouTube</button><div id="grip"></div><button id="x" aria-label="Close">✕</button></header>
+<main><div id="log"><div class="hint" id="intro"></div></div><img id="shot" alt="Screenshot of your game" hidden>
+<textarea id="q" rows="3" placeholder="Where are you stuck?" aria-label="Your question"></textarea>
+<div class="row"><label id="sl" hidden><input type="checkbox" id="s" checked> Send this screenshot</label><button class="line" id="yt">Find video</button><button class="go" id="go">Ask</button></div></main>
+<script>
+const K=location.hash.slice(1),$=i=>document.getElementById(i),tell=m=>window.ipc.postMessage(m);let game='',last='';
+const api=(p,b)=>fetch(p,{method:b?'POST':'GET',headers:{'X-Vanta':K},body:b&&JSON.stringify(b)});
+const tab=i=>['tAsk','tGpt','tYt'].forEach(t=>$(t).classList.toggle('on',t==i));
+const text=()=>[game,$('q').value.trim()].filter(Boolean).join(' ');
+$('tAsk').onclick=()=>{note('');tab('tAsk');tell('ask')};
+const note=t=>$('grip').textContent=t;
+const withShot=()=>!$('sl').hidden&&$('s').checked;
+$('tGpt').onclick=()=>{tab('tGpt');note(withShot()?'Adding your screenshot':'');tell((withShot()?'chatgpt+shot ':'chatgpt ')+(last||$('q').value.trim()?[game,$('q').value.trim()||last].filter(Boolean).join(': '):''))};
+$('tYt').onclick=$('yt').onclick=()=>{note('');tab('tYt');tell('youtube '+text())};
+$('x').onclick=()=>tell('close');$('grip').onmousedown=()=>tell('drag');
+addEventListener('keydown',e=>{if(e.key=='Escape')tell('close')});
+$('q').onkeydown=e=>{if(e.key=='Enter'&&!e.shiftKey){e.preventDefault();ask()}};$('go').onclick=ask;
+function add(c,t){const d=document.createElement('div');d.className=c;d.textContent=t;$('log').append(d);d.scrollIntoView();return d}
+async function ask(){const q=$('q').value.trim();if(!q||$('go').disabled)return;last=q;$('intro').hidden=true;add('q',q);const a=add('a hint','Thinking…');$('go').disabled=true;
+ try{const r=await(await api('/api/ask',{question:q,screenshot:withShot()})).json();a.className=r.error?'a err':'a';a.textContent=r.error||r.answer;if(r.error){const b=document.createElement('button');b.className='line';b.textContent='Ask ChatGPT instead';b.onclick=()=>$('tGpt').click();b.style.display='block';b.style.marginTop='8px';a.append(b)}if(!r.error)$('q').value=''}
+ catch{a.className='a err';a.textContent='Vanta is not running.'}$('go').disabled=false;a.scrollIntoView()}
+(async()=>{const h=await(await api('/api/help')).json();game=h.game||'';document.body.className=h.theme;document.documentElement.style.setProperty('--a',`rgb(${h.accent})`);
+ $('intro').textContent=h.key?(game?`Ask anything about ${game}.`:'Ask anything about your game.')+(h.hints?' Hints only, no spoilers.':''):'Add a free Gemini key in Settings to ask here. ChatGPT and YouTube work without one.';
+ if(h.shot){$('sl').hidden=false;$('shot').src=URL.createObjectURL(await(await api('/api/shot')).blob());$('shot').hidden=false}$('q').focus()})();
+</script></html>

@@ -1,0 +1,58 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Vanta Remote</title>
+<style>
+:root{--a:#00e5ff;--bg:#0b0a18;--card:#16142b;--line:#2b2850;--t:#eef4ff;--d:#a39bc9;--r:6px}
+body.Minimal{--bg:#121316;--card:#1b1c21;--line:#2b2d34;--t:#f0f1f4;--d:#9a9daa;--r:12px}
+body.Glass{--bg:linear-gradient(160deg,#33456e,#1d2238 60%,#40305c);--card:#ffffff1a;--line:#ffffff33;--t:#fff;--d:#ced6e8;--r:18px}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{height:100%;margin:0}
+body{background:var(--bg) fixed;color:var(--t);font:16px/1.45 system-ui,sans-serif;display:flex;flex-direction:column}
+main{flex:1;overflow:auto;padding:max(16px,env(safe-area-inset-top)) 16px 16px}section{display:none}section.on{display:flex;flex-direction:column;gap:14px;min-height:100%}
+nav{display:flex;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}nav button{flex:1;border:0;background:none;padding:14px 4px;color:var(--d);border-radius:0}nav .on{color:var(--a)}
+button,input,textarea{font:inherit;color:var(--t);background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:13px 14px;min-width:0}
+button:active{border-color:var(--a)}.big{padding:20px;font-size:19px;font-weight:600}.big.on{background:var(--a);color:#06121a;border-color:var(--a)}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:10px}.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.row{display:flex;gap:10px}.row>:first-child{flex:1}
+.c{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px}.c b{display:block;font-size:26px;font-variant-numeric:tabular-nums}.c span,h2{color:var(--d);font-size:14px;font-weight:400;margin:0}
+#fps b{font-size:58px;line-height:1.1;color:var(--a)}#pad{flex:1;min-height:260px;touch-action:none;display:grid;place-items:center;color:var(--d);text-align:center}
+#msg{position:fixed;left:16px;right:16px;bottom:78px;background:var(--t);color:#111;border-radius:var(--r);padding:12px 14px;opacity:0;pointer-events:none;transition:opacity .2s}#msg.on{opacity:1}
+#ans{white-space:pre-wrap}a{color:var(--a)}
+</style>
+<main>
+<section id="stats" class="on"><h2 id="game">Connecting…</h2><div class="c" id="fps"><b>--</b><span>FPS</span></div>
+<div class="g" id="cells"></div><button class="big" id="gm">Gaming mode</button><div class="g"><button data-c='{"cmd":"save_replay"}'>Save replay</button><button data-c='{"cmd":"overlay"}'>Overlay on/off</button></div></section>
+<section id="apps"><h2>On your PC</h2><div class="g" id="pins"></div><form class="row" id="fu"><input id="u" placeholder="Open a link on the PC" aria-label="Link" autocapitalize="off"><button>Open</button></form>
+<form class="row" id="fy"><input id="y" placeholder="Search YouTube on the PC" aria-label="YouTube search"><button>Search</button></form>
+<h2>On this phone</h2><a href="whatsapp://send">Open WhatsApp here</a><h2>Games</h2><div class="g" id="games"></div></section>
+<section id="ctl"><div class="c" id="pad">Slide to move. Tap to click.<br>Two fingers: scroll, or tap to right-click.</div>
+<form class="row" id="ft"><input id="t" placeholder="Type on the PC" aria-label="Text to type"><button>Send</button></form>
+<div class="g3"><button data-c='{"cmd":"key","key":"enter"}'>Enter</button><button data-c='{"cmd":"key","key":"back"}'>Delete</button><button data-c='{"cmd":"key","key":"esc"}'>Esc</button>
+<button data-c='{"cmd":"media","key":"prev"}'>Previous</button><button data-c='{"cmd":"media","key":"play"}'>Play</button><button data-c='{"cmd":"media","key":"next"}'>Next</button>
+<button data-c='{"cmd":"media","key":"down"}'>Vol −</button><button data-c='{"cmd":"media","key":"mute"}'>Mute</button><button data-c='{"cmd":"media","key":"up"}'>Vol +</button></div></section>
+<section id="help"><h2>Stuck? Ask without leaving the game.</h2><form id="fa" style="display:grid;gap:10px"><textarea id="q" rows="3" placeholder="How do I beat this boss?" aria-label="Question"></textarea><button>Ask</button></form><div id="ans"></div></section>
+</main><nav><button data-t="stats" class="on">Stats</button><button data-t="apps">Apps</button><button data-t="ctl">Control</button><button data-t="help">Help</button></nav><div id="msg" role="status"></div>
+<script>
+const $=i=>document.getElementById(i);if(location.hash.length>20){localStorage.k=location.hash.slice(1);history.replaceState(0,'','/')}const K=localStorage.k||'';
+const api=async(p,b)=>{const r=await fetch(p,{method:b?'POST':'GET',headers:{'X-Vanta':K},body:b&&JSON.stringify(b)});if(r.status==401)throw Error('Scan the code on your PC again.');if(!r.ok)throw Error('The PC refused that.');return r.json()};
+let mt;const say=t=>{$('msg').textContent=t;$('msg').classList.add('on');clearTimeout(mt);mt=setTimeout(()=>$('msg').classList.remove('on'),2600)};
+const cmd=c=>api('/api/cmd',c).catch(e=>say(e.message));
+document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>cmd(JSON.parse(b.dataset.c)));
+document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>{document.querySelectorAll('nav button,section').forEach(e=>e.classList.remove('on'));b.classList.add('on');$(b.dataset.t).classList.add('on')});
+const form=(f,i,fn)=>$(f).onsubmit=e=>{e.preventDefault();const v=$(i).value.trim();if(v){fn(v);$(i).value='';$(i).blur()}};
+form('fu','u',url=>cmd({cmd:'open_url',url}));form('fy','y',text=>cmd({cmd:'search',text}));form('ft','t',text=>cmd({cmd:'type',text}));
+$('fa').onsubmit=async e=>{e.preventDefault();const question=$('q').value.trim();if(!question)return;$('ans').textContent='Thinking…';try{const r=await api('/api/ask',{question});$('ans').textContent=r.error||r.answer}catch(x){$('ans').textContent=x.message}};
+let on=false,nid=null;$('gm').onclick=()=>cmd({cmd:'gaming',on:!on});
+const n=(v,u,d=0)=>v==null?'--':v.toFixed(d)+u;
+async function tick(){try{const s=await api('/api/state'),h=s.hw;on=s.gaming;$('game').textContent=s.game||'No game running';$('fps').firstChild.textContent=s.fps>0?Math.round(s.fps):'--';
+ $('gm').textContent=s.busy?'Working…':on?'Gaming mode is on':'Turn gaming mode on';$('gm').classList.toggle('on',on);
+ const c=[['1% low',s.low1>0?Math.round(s.low1):'--'],['Ping',n(s.net.ping,' ms')],['CPU',n(h.cpu,'%')],['CPU temp',n(h.cpu_temp,'°')],['GPU',n(h.gpu,'%')],['GPU temp',n(h.gpu_temp,'°')],['RAM',n(h.ram_used,' GB',1)],['VRAM',n(h.vram_used,' GB',1)]];
+ $('cells').replaceChildren(...c.map(([k,v])=>{const d=document.createElement('div');d.className='c';const b=document.createElement('b'),p=document.createElement('span');b.textContent=v;p.textContent=k;d.append(b,p);return d}));
+ if(nid!==null&&s.notice_id!=nid)say(s.notice);nid=s.notice_id}catch(e){$('game').textContent=e.message=='Failed to fetch'?'Cannot reach the PC. Same Wi-Fi?':e.message}
+ setTimeout(tick,document.hidden?5000:1000)}
+(async()=>{try{const s=await api('/api/setup');document.body.className=s.theme;document.documentElement.style.setProperty('--a',`rgb(${s.accent})`);
+ const mk=(t,c)=>{const b=document.createElement('button');b.textContent=t;b.onclick=()=>cmd(c);return b};
+ $('pins').replaceChildren(...s.pinned.map((p,index)=>mk(p,{cmd:'pinned',index})));$('games').replaceChildren(...s.games.map(g=>mk(g.name,{cmd:'launch',id:g.id})));}catch(e){}tick()})();
+// Touchpad: movement is merged while a request is in flight, so it never lags behind.
+const P=$('pad'),T=new Map();let dx=0,dy=0,sy=0,busy=false,moved=0,most=0,t0=0;
+async function flush(){if(busy)return;busy=true;while(Math.abs(dx)>=1||Math.abs(dy)>=1||Math.abs(sy)>=1){let c;if(Math.abs(sy)>=1){c={cmd:'scroll',dy:Math.round(sy)};sy=0}else{const x=Math.trunc(dx),y=Math.trunc(dy);dx-=x;dy-=y;c={cmd:'mouse',dx:x,dy:y}}await cmd(c)}busy=false}
+P.onpointerdown=e=>{P.setPointerCapture(e.pointerId);if(!T.size){moved=0;most=0;t0=Date.now()}T.set(e.pointerId,[e.clientX,e.clientY]);most=Math.max(most,T.size)};
+P.onpointermove=e=>{const p=T.get(e.pointerId);if(!p)return;const x=e.clientX-p[0],y=e.clientY-p[1];T.set(e.pointerId,[e.clientX,e.clientY]);moved+=Math.abs(x)+Math.abs(y);if(T.size>1)sy+=y*2;else if(most==1){const v=1.4+Math.hypot(x,y)/12;dx+=x*v;dy+=y*v}flush()};
+P.onpointerup=P.onpointercancel=e=>{T.delete(e.pointerId);if(!T.size&&e.type=='pointerup'&&moved<10&&Date.now()-t0<300)cmd({cmd:'click',right:most>1})};
+</script></html>
