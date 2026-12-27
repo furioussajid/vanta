@@ -26,7 +26,8 @@ const NAV: &[(&str, &[(Page, &str)])] = &[
     ("Replays", &[(Page::Replays, "Replays")]),
     ("AI help", &[(Page::Help, "AI help")]),
     ("Phone", &[(Page::Phone, "Phone")]),
-    ("Settings", &[(Page::General, "General"), (Page::Account, "Account"), (Page::SetLook, "Look and sound"), (Page::SetMode, "Gaming mode"), (Page::SetOverlay, "Overlay settings"), (Page::SetReplays, "Recording"), (Page::SetGames, "Games and artwork"), (Page::SetKeys, "Hotkeys"), (Page::SetMore, "Phone and AI")]),
+    ("Account", &[(Page::Account, "Account")]),
+    ("Settings", &[(Page::General, "General"), (Page::SetLook, "Look and sound"), (Page::SetMode, "Gaming mode"), (Page::SetOverlay, "Overlay settings"), (Page::SetReplays, "Recording"), (Page::SetGames, "Games and artwork"), (Page::SetKeys, "Hotkeys"), (Page::SetMore, "Phone and AI")]),
 ];
 
 #[derive(Default)]
@@ -159,6 +160,8 @@ fn merge(old: &mut Vec<RunningApp>, new: Vec<RunningApp>) {
 }
 
 fn poll(d: Arc<Mutex<Data>>, ctx: Context, page: Arc<AtomicU8>, hidden: Arc<AtomicBool>, fast: Arc<AtomicBool>) {
+    // Behind another window, once a second is enough: the sensors are read that often.
+    let pause = || if fast.load(Relaxed) { 120 } else if ctx.input(|i| i.focused) { 500 } else { 1000 };
     let (mut api, mut revs, mut n, mut misses): (Option<Api>, _, u32, u32) = (None, None, 0, 0);
     let mut met = false;
     let mut stamp = vec![];
@@ -171,7 +174,7 @@ fn poll(d: Arc<Mutex<Data>>, ctx: Context, page: Arc<AtomicU8>, hidden: Arc<Atom
             std::process::exit(0);
         }
         if api.is_none() { api = Api::connect(); revs = None; }
-        let live = api.as_ref().and_then(|a| a.get::<Live>("/api/state"));
+        let live = api.as_ref().and_then(|a| a.get::<Live>(if hidden.load(Relaxed) { "/api/state?minimized" } else { "/api/state" }));
         if let (Some(a), Some(l)) = (&api, live) {
             misses = 0;
             met = true;
@@ -201,7 +204,7 @@ fn poll(d: Arc<Mutex<Data>>, ctx: Context, page: Arc<AtomicU8>, hidden: Arc<Atom
             if misses % 8 == 4 && misses < 60 { spawn_self("--background"); }
         }
         n = n.wrapping_add(1);
-        if hidden.load(Relaxed) { thread::sleep(Duration::from_secs(3)); } else { ctx.request_repaint(); thread::sleep(Duration::from_millis(if fast.load(Relaxed) { 120 } else { 500 })); }
+        if hidden.load(Relaxed) { thread::sleep(Duration::from_secs(3)); } else { ctx.request_repaint(); thread::sleep(Duration::from_millis(pause())); }
     }
 }
 

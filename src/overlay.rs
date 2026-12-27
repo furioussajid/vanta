@@ -265,6 +265,9 @@ impl Overlay {
         }
     }
 
+    /// Something of it is on the screen, so it still has to be updated or taken away.
+    pub fn busy(&self) -> bool { self.shown || self.noted || self.slot.is_some() }
+
     pub fn update(&mut self, c: &Config, l: &Live, visible: bool, note: Option<(String, bool)>) {
         let rtss = (visible || note.is_some()) && !l.anti_cheat && match c.overlay_engine { OverlayEngine::Window => false, OverlayEngine::Rtss => true, OverlayEngine::Auto => exclusive_fullscreen() } && frames::rtss_open(false).is_some();
         if rtss {

@@ -1,67 +1,90 @@
 # Vanta
 
-A light gaming mode for Windows, written in Rust. It lives in the tray.
+A light gaming mode for Windows, written in Rust. One button gets your PC ready for a game and puts everything back when you stop playing. Vanta also gathers your games in one place, shows FPS and temperatures, saves replays and lets you ask for help without leaving the game.
 
-## Install
+It waits in the tray and uses next to nothing while it does: about 3 MB of memory after Windows starts and 0.04 % of one processor core.
 
-Run `vanta.exe --install` from a folder that also holds `tools`, or use Settings, General, "Install on this PC". It copies Vanta to `%LOCALAPPDATA%\Programs\Vanta`, adds it to the Start menu and to Windows' list of apps, and needs no administrator rights. Running it again updates the installed copy. Remove Vanta in Windows Settings, Apps, or with `vanta.exe --uninstall`; settings, reports and clips are kept.
+![Home](docs/home.png)
 
-## Default hotkeys
+## What it does
+
+- **Gaming mode.** Closes the apps you choose, pauses Windows services you choose, switches to the high performance power plan and tunes the network. When you stop, it reopens the apps and restores every setting, even after a crash.
+- **Your games together.** Finds games from Steam, Epic, GOG Galaxy and others, and takes any game you add by hand. Artwork is fetched for you.
+- **A page for every game.** Description, pictures, trailers, critic score, average play time, price and your own play time.
+- **Play time history.** Adds up hours from Steam, GOG Galaxy, Epic (after you sign in there) and Vanta itself.
+- **Overlay.** FPS, 1 % low, processor and graphics load, temperatures, input delay and ping. Three styles, any corner.
+- **Benchmarks and reports.** Records each session and tells you what holds your FPS back.
+- **Instant replay.** One key saves the last 30 seconds, with your microphone in a separate file.
+- **Help beside the game.** Ask Gemini (with your own free key), ChatGPT or YouTube in a slim panel. Vanta can add a screenshot of the game.
+- **Phone remote.** Control gaming mode, media, the mouse and apps from your phone's browser on the same Wi-Fi. Nothing to install on the phone.
+- **Account, if you want one.** Your play time follows you to other computers, and you can take over the settings of another PC. Vanta works without it.
+- **Anti-cheat aware.** In games known to use anti-cheat, Vanta does not draw through RTSS and the phone cannot move the mouse or type.
+
+## Pictures
+
+| Games | Game page |
+| --- | --- |
+| ![Games](docs/games.png) | ![Game page](docs/game-page.png) |
+
+| Overlay | Gaming mode options |
+| --- | --- |
+| ![Overlay](docs/overlay.png) | ![Gaming mode options](docs/gaming-mode.png) |
+
+![Account](docs/account.png)
+
+The play times in these pictures are made up. Game artwork belongs to its owners.
+
+## Installation
+
+You need 64-bit Windows 10 or 11.
+
+1. Download `Vanta-windows-x64.zip` from the [latest release](../../releases/latest).
+2. Right-click the file, choose **Extract All**, and open the extracted folder.
+3. Double-click `install.cmd`. Vanta is installed for your user, added to the Start menu and opened. No administrator rights are needed.
+4. In Vanta, press **Finish setup** once. Windows asks for permission one time. This step is needed for FPS, processor temperature, pausing services and the phone remote. The rest works without it.
+
+Windows may show "Windows protected your PC", because Vanta is not signed with a paid certificate. Choose **More info**, then **Run anyway**, if you trust the download.
+
+To update, download the new release and run `install.cmd` again. Your settings stay.
+
+To remove Vanta, open Windows Settings, Apps. Settings, reports and clips are kept in `%APPDATA%\Vanta` and `Videos\Vanta`; delete those folders if you do not want them.
+
+### Good to know
+
+- Graphics card readings come directly from NVIDIA cards. For AMD and Intel cards, keep MSI Afterburner running and Vanta reads them from there.
+- Vanta has been tested on one Windows 10 PC with an NVIDIA card so far. Reports from other computers are welcome under [Issues](../../issues).
+
+## Hotkeys
 
 | Key | Action |
 | --- | --- |
 | Alt+F8 | Start or stop a benchmark |
-| Alt+F9 | Show or hide the overlay (closed at the start of each game unless set otherwise) |
+| Alt+F9 | Show or hide the overlay |
 | Alt+F10 | Save the last 30 seconds |
-| Alt+F11 | Open the game help panel |
+| Alt+F11 | Open the help panel |
 
-If another program already holds one of these, Vanta moves it to a free combination. Settings, Hotkeys shows the current ones.
+If another program already holds one of these, Vanta moves it to a free combination. Settings, Hotkeys shows and changes them.
 
-## Build
+## What it uses
 
-Needs Rust with the MSVC toolchain, plus `ffmpeg.exe`, `PresentMon.exe`, `IntelMSR.bin` and `AMDFamily17.bin` in `tools/`.
+Measured on a PC with a 12-thread processor. Percentages are of one core.
 
-    cargo test
-    cargo build --release
+| Situation | Processor | Memory (private) |
+| --- | --- | --- |
+| In the tray, window not opened yet | 0.04 % | 3 MB |
+| In the tray, after the window was opened or a game was played | 0.04 % | 18 MB |
+| Window open behind other windows | 1.3 % | 35 MB |
 
-Then copy `target/release/vanta.exe` next to a `tools` folder.
+The one-time setup adds a small helper that uses about 5 MB. Vanta takes about 160 MB on disk, most of it FFmpeg, plus artwork.
 
-- FFmpeg: BtbN LGPL build, version 8.1. Newer builds need NVIDIA driver 610 or later.
-- PresentMon: 2.6.1 console build from GameTechDev.
+## Privacy
 
-## How it is built
+Settings, reports and clips stay on your PC. Vanta has no ads and no usage tracking. It contacts game stores and Wikipedia for artwork and facts, and an AI service only when you ask something. If you create an account, your user name, e-mail, play times and a copy of your settings are kept in Google Firebase, readable only by you and the project's owner. You can delete the account in Vanta.
 
-One program with several roles, so memory is only used while something is open:
+## Build it yourself
 
-- `vanta.exe`: tray, game detection, sensors, overlay, replay
-- `vanta.exe --ui`: the main window
-- `vanta.exe --helper`: runs as administrator after the one-time setup; reads CPU temperature and frame times, pauses services
-- `vanta.exe --help-panel`: AI, ChatGPT and YouTube beside the game. The ChatGPT tab puts the question and game screenshot in the message box; you press send
+See [docs/TECHNICAL.md](docs/TECHNICAL.md).
 
-Settings, reports and restore data are in `%APPDATA%\Vanta`. Clips go to `Videos\Vanta`.
+## Thanks to
 
-Everything gaming mode changes is written to `restore.json` first. If the PC crashes, the next start puts it back.
-
-Setup copies the helper to `C:\Program Files\Vanta`, adds the scheduled task "Vanta Helper" and a firewall rule for the phone port. Run `vanta.exe --remove-setup` as administrator to undo it.
-
-The Games page lists the launchers the user chose (Epic, Steam and GOG Galaxy at first). Installed ones are found through the links they register with Windows (`library.rs`, `LAUNCHERS`); any other program can be added. Removed games stay installed and can be brought back from "Removed games".
-
-Each game has its own start options: the game itself, a launcher, or another program, plus arguments. A launcher that knows the game starts it; Galaxy is matched by the program file set in it. Otherwise Vanta opens the launcher, waits for its window, then starts the game (`library::plan`).
-
-Missing artwork is looked up by game name or store id at Epic, Steam, GOG and Wikipedia, and kept in `%APPDATA%\Vanta\art`. Pictures picked by hand end in `_own` and are used first.
-
-Games has two tabs, Installed and Previously played, and a page for each game. `history.rs` adds up play time from three places: GOG Galaxy's database (`galaxy-2.0.db`, opened read-only with Windows' own SQLite), Steam's `localconfig.vdf`, and Vanta's own `played.json`. A session Galaxy counted is marked, so it is not added twice. Epic keeps play time only in the account: `epic.rs` reads it after the user signs in on Epic's own page. Without that, a time can be typed in under Options.
-
-The page of a game (`ui/game.rs`) shows facts gathered by `ui/info.rs`: description, genres and pictures from GOG's game database, price, Metacritic score and trailers from Steam, average play time and player opinion from SteamSpy (estimates), and one or two sentences from Wikipedia. Answers are kept for two weeks in `info`, prices for three hours. Trailers play through FFmpeg (`ui/media.rs`); YouTube ones open in the browser.
-
-Accounts (`cloud.rs`, `ui/account.rs`) use Google Firebase: Authentication for e-mail and password, Firestore for one record per computer at `users/<user>/computers/<computer>`. Each computer writes only its own record; `history.rs` adds the others up. Store and Galaxy times take the highest number, sessions are summed. Secrets, folders and games are left out of the saved settings (`LOCAL` in `config.rs`).
-
-To switch accounts on, make a Firebase project with e-mail and password sign-in and a Firestore database, publish `cloud/firestore.rules` there, and put the project's id and web API key in `cloud/project.json`. Both are public values; the rules protect the data. To test without a project, run `firebase emulators:start --project demo-vanta --only auth,firestore` with those rules and set `VANTA_CLOUD_TEST=<auth port>,<firestore port>`, then `cargo test --release two_computers -- --ignored`.
-
-To look at pages without a visible window, set `VANTA_SNAP` to a file: the window stays hidden and its picture is written there (width, height, then blue-green-red pixels).
-
-Versions are kept with git: one commit per change, and a tag (`v1`, `v2`) for each installed version. `git switch --detach v1` shows an old one, `git switch main` returns.
-
-Galaxy starts games that were added to it by hand with `GalaxyClient.exe /command=runGame /gameId=generic_<number>`. The number alone does not work.
-
-The window does not use OpenGL or any other graphics card drawing, because those windows flickered. `ui/raster.rs` draws the egui shapes on the processor and `ui/window.rs` copies only the changed part to the screen.
+[egui](https://github.com/emilk/egui), [FFmpeg](https://ffmpeg.org), [PresentMon](https://github.com/GameTechDev/PresentMon) and [PawnIO](https://pawnio.eu). Their licences are in `tools`, those of the fonts in `assets/OFL.txt`.

@@ -339,12 +339,14 @@ impl Core {
         let (mut sensors, mut src, mut recent) = (Sensors::new(), FrameSource::default(), Recent::default());
         let (mut play, mut bench): (Option<Playing>, Option<Session>) = (None, None);
         let (mut last_slow, mut last_pid) = (Instant::now() - Duration::from_secs(5), 0);
+        let mut looked = Instant::now();
         loop {
             let cfg = self.config();
             let mut pid = win::foreground_pid();
             let front = pid;
-            if pid != last_pid || play.is_none() {
-                last_pid = pid;
+            // The same window in front is looked up again now and then: the list of games may have changed.
+            if pid != last_pid || play.is_none() && (looked.elapsed().as_secs() >= 5 || self.awaited.lock().unwrap().is_some()) {
+                (last_pid, looked) = (pid, Instant::now());
                 let owner = |pid| win::process_path(pid).and_then(|p| library::find(&self.games.read().unwrap(), &p).cloned());
                 let mut found = owner(pid);
                 if found.is_none() && play.is_none() {
@@ -436,6 +438,7 @@ impl Core {
                     // Wait a little: some games restart themselves.
                     if p.gone.is_some_and(|g| g.elapsed().as_secs() >= 6) {
                         let p = play.take().unwrap();
+                        last_pid = 0;
                         src.stop();
                         self.link.watch(0);
                         self.bench.store(false, Relaxed);

@@ -1,0 +1,3 @@
+# No separate Visual C++ runtime is needed on the PC that runs Vanta.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

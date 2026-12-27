@@ -138,9 +138,10 @@ pub fn run(background: bool) {
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             match m.message {
                 WM_TIMER | MSG_FLASH if m.hwnd.is_null() => if let Some(o) = &mut overlay {
-                    let v = core.overlay_visible();
+                    let (v, note) = (core.overlay_visible(), core.flash());
+                    if !v && note.is_none() && !o.busy() { continue; }
                     let (c, l) = (core.cfg.read().unwrap().clone(), core.live.read().unwrap().clone());
-                    o.update(&c, &l, v, core.flash());
+                    o.update(&c, &l, v, note);
                 },
                 WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, _ => Cmd::Bench }),
                 MSG_CONFIG if m.hwnd.is_null() => { hotkeys(&core, &mut keys); sync_phone(&core, &mut phone); }

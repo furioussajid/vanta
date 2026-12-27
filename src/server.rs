@@ -46,7 +46,7 @@ pub fn local(core: Arc<Core>) -> std::io::Result<()> {
         if url == "/panel" { reply(r, 200, "text/html; charset=utf-8", PANEL.into()); continue; }
         if !authorized(&r, &core.token) { reply(r, 401, "text/plain", b"no".to_vec()); continue; }
         match (r.method().clone(), url.as_str()) {
-            (Method::Get, "/api/state") => { core.touch(); let l = core.live.read().unwrap().clone(); send(r, &l); }
+            (Method::Get, "/api/state") => { if !r.url().ends_with("?minimized") { core.touch(); } let l = core.live.read().unwrap().clone(); send(r, &l); }
             (Method::Get, "/api/config") => send(r, &core.config()),
             (Method::Get, "/api/games") => { let g = core.games.read().unwrap().clone(); send(r, &g); }
             (Method::Get, "/api/reports") => send(r, &analysis::load_reports()),

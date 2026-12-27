@@ -71,12 +71,14 @@ impl Nvml {
 
 fn gb(b: u64) -> f32 { b as f32 / 1_073_741_824.0 }
 
-pub struct Sensors { prev: Vec<CoreTimes>, nvml: Option<Nvml> }
+pub struct Sensors { prev: Vec<CoreTimes>, nvml: Option<Nvml>, tried: bool }
 
 impl Sensors {
-    pub fn new() -> Self { Self { prev: core_times(), nvml: Nvml::new() } }
+    pub fn new() -> Self { Self { prev: core_times(), nvml: None, tried: false } }
 
     pub fn read(&mut self) -> Hw {
+        // Opened on first use: it takes 16 MB and the driver never gives that back.
+        if !self.tried { self.tried = true; self.nvml = Nvml::new(); }
         let mut hw = Hw::default();
         let now = core_times();
         if now.len() == self.prev.len() && !now.is_empty() {
