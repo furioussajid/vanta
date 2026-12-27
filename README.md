@@ -73,7 +73,7 @@ Measured on a PC with a 12-thread processor. Percentages are of one core.
 | --- | --- | --- |
 | In the tray, window not opened yet | 0.04 % | 3 MB |
 | In the tray, after the window was opened or a game was played | 0.04 % | 18 MB |
-| Window open behind other windows | 1.3 % | 35 MB |
+| Window open behind other windows | 0.4 to 1 % | 40 MB |
 
 The one-time setup adds a small helper that uses about 5 MB. Vanta takes about 160 MB on disk, most of it FFmpeg, plus artwork.
 
