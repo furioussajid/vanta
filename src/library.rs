@@ -138,15 +138,16 @@ pub fn plain(name: &str) -> String {
     }
     out.split_whitespace().filter(|w| !["x64", "x86", "win64", "win32", "shipping", "launcher", "game"].contains(w)).collect::<Vec<_>>().join(" ")
 }
-/// The same game, whatever the edition: "Sekiro: Shadows Die Twice" and "... - Game of the Year Edition".
-pub fn same_game(a: &str, b: &str) -> bool {
-    let core = |s: &str| {
-        let p = plain(s).replace("game of the year", "goty").replace("of the year", "goty");
-        p.split(' ').filter(|w| !["goty", "deluxe", "ultimate", "gold", "definitive", "complete", "enhanced", "standard", "premium", "anniversary", "digital", "edition", "remastered"].contains(w)).collect::<String>()
-    };
-    let (a, b) = (core(a), core(b));
-    !a.is_empty() && a == b
+/// The name without edition words, with "II" written as 2 and without a year at the end:
+/// "Red Dead Redemption II: Ultimate Edition" becomes "red dead redemption 2".
+pub fn core_name(s: &str) -> String {
+    let s = match s.rsplit_once(" (") { Some((a, y)) if y.len() == 5 && y[..4].bytes().all(|b| b.is_ascii_digit()) => a, _ => s };
+    let p = plain(s).replace("game of the year", "goty").replace("of the year", "goty");
+    p.split(' ').filter(|w| !["goty", "deluxe", "ultimate", "gold", "definitive", "complete", "enhanced", "standard", "premium", "anniversary", "digital", "edition", "remastered"].contains(w))
+        .map(|w| match w { "ii" => "2", "iii" => "3", "iv" => "4", "v" => "5", "vi" => "6", "vii" => "7", "viii" => "8", w => w }).collect::<Vec<_>>().join(" ")
 }
+/// The same game, whatever the edition.
+pub fn same_game(a: &str, b: &str) -> bool { let (a, b) = (core_name(a).replace(' ', ""), core_name(b).replace(' ', "")); !a.is_empty() && a == b }
 
 /// Store apps in the order they are shown: link name, title, and the store its games are listed under.
 const LAUNCHERS: &[(&str, &str, &str)] = &[("com.epicgames.launcher", "Epic Games", "Epic"), ("steam", "Steam", "Steam"), ("goggalaxy", "GOG Galaxy", "GOG"), ("origin2", "EA app", "EA"),
@@ -280,7 +281,7 @@ mod tests {
     }
     #[test]
     fn editions_are_the_same_game() {
-        for (a, b) in [("Sekiro™: Shadows Die Twice", "Sekiro: Shadows Die Twice - Game of the Year Edition"), ("Grand Theft Auto V Enhanced", "Grand Theft Auto V"), ("The Witcher 3: Wild Hunt — Remastered", "The Witcher 3 Wild Hunt")] { assert!(same_game(a, b), "{a}"); }
+        for (a, b) in [("Sekiro™: Shadows Die Twice", "Sekiro: Shadows Die Twice - Game of the Year Edition"), ("Grand Theft Auto V Enhanced", "Grand Theft Auto V"), ("The Witcher 3: Wild Hunt — Remastered", "The Witcher 3 Wild Hunt"), ("Red Dead Redemption II: Ultimate Edition", "Red Dead Redemption 2"), ("God of War (2018)", "God of War")] { assert!(same_game(a, b), "{a}"); }
         for (a, b) in [("God of War", "God of War Ragnarök"), ("Far Cry 3", "Far Cry 4"), ("", "")] { assert!(!same_game(a, b), "{a}"); }
     }
     #[test]

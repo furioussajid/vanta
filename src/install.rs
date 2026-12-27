@@ -74,10 +74,11 @@ fn put() -> Result<(), String> {
     Ok(())
 }
 
-pub fn run() {
+/// `silent` leaves the window closed: only the tray part starts again.
+pub fn run(silent: bool) {
     quit_running();
     match put() {
-        Ok(()) => { let _ = std::process::Command::new(dir().join("vanta.exe")).current_dir(dir()).spawn(); }
+        Ok(()) => { let _ = std::process::Command::new(dir().join("vanta.exe")).args(silent.then_some("--background")).current_dir(dir()).spawn(); }
         Err(e) => { message(&format!("Vanta could not be installed.\n\n{e}"), MB_ICONERROR); }
     }
 }

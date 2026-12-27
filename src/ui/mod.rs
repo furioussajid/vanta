@@ -1,7 +1,9 @@
 //! The main window. A separate process, so closing it frees all its memory.
 mod art;
+mod game;
 mod info;
 mod look;
+mod media;
 mod pages;
 mod play;
 mod raster;
@@ -31,7 +33,7 @@ pub struct Data { pub live: Live, pub games: Vec<Game>, pub reports: Vec<Report>
 
 /// Games with their play time, worked out again only when something changed.
 #[derive(Default)]
-pub struct Shelf { games: Vec<Game>, from: Arc<History>, pub stats: HashMap<String, Stats>, pub past: Vec<Game> }
+pub struct Shelf { games: Vec<Game>, typed: std::collections::BTreeMap<String, config::OwnTime>, from: Arc<History>, pub stats: HashMap<String, Stats>, pub past: Vec<Game> }
 impl Shelf {
     pub fn of(&self, g: &Game) -> Stats { self.stats.get(&g.id).copied().unwrap_or_default() }
     pub fn history(&self) -> &Arc<History> { &self.from }
@@ -72,7 +74,7 @@ pub struct App {
     pub chat: Arc<Mutex<Vec<(bool, String)>>>, pub asking: Arc<AtomicBool>, pub question: String, pub osd: Option<(TextureHandle, Instant)>, pub osd_fonts: Option<(ab_glyph::FontVec, ab_glyph::FontVec)>, pub more: bool,
     pub search: String, pub key: String, pub url: (String, String), pub report: Option<String>, pub compare: Option<String>, pub ask_delete: Option<String>,
     pub launchers: Vec<Game>, pub picker: Option<pages::Picker>, pub options: Option<String>, pub pick_for: pages::PickFor, pub rec: Option<usize>, pub ask_reset: bool,
-    pub shelf: Shelf, pub infos: info::Infos, pub open: Option<String>, pub sort: pages::Sort,
+    pub shelf: Shelf, pub infos: info::Infos, pub stage: game::Stage, pub pics: media::Pics, pub open: Option<String>, pub sort: pages::Sort,
 }
 
 pub fn run() {
@@ -108,17 +110,18 @@ impl App {
             fx: Default::default(), art: art::Art::new(ctx), picked: Default::default(), fast,
             hero: None, old_hero: None, chat: Default::default(), asking: Default::default(), question: String::new(), osd: None, osd_fonts: None, more: false,
             search: String::new(), key: String::new(), url: Default::default(), report: None, compare: None, ask_delete: None, launchers: crate::library::launchers(), picker: None, options: None, pick_for: pages::PickFor::Game, rec: None, ask_reset: false,
-            shelf: Shelf::default(), infos: Default::default(), open: None, sort: pages::Sort::Recent }
+            shelf: Shelf::default(), infos: Default::default(), stage: Default::default(), pics: Default::default(), open: None, sort: pages::Sort::Recent }
     }
     fn shelve(&mut self, d: &Data) {
         if self.page != Page::Past && self.open.is_none() { self.art.drop_past(); }
-        if Arc::ptr_eq(&self.shelf.from, &d.history) && self.shelf.games == d.games { return; }
+        if self.open.is_none() || !matches!(self.page, Page::Library | Page::Past) || self.options.is_some() || self.picker.is_some() { self.close_stage(); }
+        if Arc::ptr_eq(&self.shelf.from, &d.history) && self.shelf.games == d.games && self.shelf.typed == self.cfg.own_times { return; }
         let h = d.history.clone();
         let mut past = h.all(&d.games);
-        let stats: HashMap<String, Stats> = d.games.iter().chain(&past).map(|g| (g.id.clone(), h.stats(g))).collect();
+        let stats: HashMap<String, Stats> = d.games.iter().chain(&past).map(|g| (g.id.clone(), h.stats(g, self.cfg.own_times.get(&g.id)))).collect();
         past.sort_by_key(|g| g.name.to_lowercase());
-        art::know(d.games.iter().chain(&past).filter_map(|g| h.record(g).map(|p| (g.id.clone(), art::Known { cover: p.cover.clone(), wide: p.wide.clone(), steam: p.steam.clone() }))).collect());
-        self.shelf = Shelf { games: d.games.clone(), from: h, stats, past };
+        art::know(d.games.iter().chain(&past).filter_map(|g| h.record(g).map(|p| (g.id.clone(), art::Known { key: p.key.clone(), cover: p.cover.clone(), wide: p.wide.clone(), steam: p.steam.clone() }))).collect());
+        self.shelf = Shelf { games: d.games.clone(), typed: self.cfg.own_times.clone(), from: h, stats, past };
     }
     fn leave_game(&mut self) { self.open = None; self.options = None; self.picker = None; }
     pub fn cmd(&self, c: Cmd) {
@@ -181,6 +184,7 @@ fn poll(d: Arc<Mutex<Data>>, ctx: Context, page: Arc<AtomicU8>, hidden: Arc<Atom
             // Read once at the start, then again when Galaxy or our own log changed.
             if stamp.is_empty() || (is(Page::Library) || is(Page::Past)) && n % 10 == 0 {
                 let s = History::stamp();
+                thread::spawn(crate::epic::update);
                 if s != stamp { stamp = s; let h = Arc::new(History::load()); d.lock().unwrap().history = h; }
             }
             if is(Page::Boost) && n % 6 == 0 { let (v, s) = (a.get("/api/apps"), a.get("/api/services")); let mut d = d.lock().unwrap(); if let Some(v) = v { merge(&mut d.apps, v); } if let Some(s) = s { d.services = s; } }

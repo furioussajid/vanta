@@ -50,7 +50,13 @@ Each game has its own start options: the game itself, a launcher, or another pro
 
 Missing artwork is looked up by game name or store id at Epic, Steam, GOG and Wikipedia, and kept in `%APPDATA%\Vanta\art`. Pictures picked by hand end in `_own` and are used first.
 
-Games has two tabs, Installed and Previously played, and a page for each game. `history.rs` adds up play time from three places: GOG Galaxy's database (`galaxy-2.0.db`, opened read-only with Windows' own SQLite), Steam's `localconfig.vdf`, and Vanta's own `played.json`. A session Galaxy counted is marked, so it is not added twice. `ui/info.rs` fetches descriptions from Steam or Wikipedia and keeps them for a month in `info`.
+Games has two tabs, Installed and Previously played, and a page for each game. `history.rs` adds up play time from three places: GOG Galaxy's database (`galaxy-2.0.db`, opened read-only with Windows' own SQLite), Steam's `localconfig.vdf`, and Vanta's own `played.json`. A session Galaxy counted is marked, so it is not added twice. Epic keeps play time only in the account: `epic.rs` reads it after the user signs in on Epic's own page. Without that, a time can be typed in under Options.
+
+The page of a game (`ui/game.rs`) shows facts gathered by `ui/info.rs`: description, genres and pictures from GOG's game database, price, Metacritic score and trailers from Steam, average play time and player opinion from SteamSpy (estimates), and one or two sentences from Wikipedia. Answers are kept for two weeks in `info`, prices for three hours. Trailers play through FFmpeg (`ui/media.rs`); YouTube ones open in the browser.
+
+To look at pages without a visible window, set `VANTA_SNAP` to a file: the window stays hidden and its picture is written there (width, height, then blue-green-red pixels).
+
+Versions are kept with git: one commit per change, and a tag (`v1`, `v2`) for each installed version. `git switch --detach v1` shows an old one, `git switch main` returns.
 
 Galaxy starts games that were added to it by hand with `GalaxyClient.exe /command=runGame /gameId=generic_<number>`. The number alone does not work.
 

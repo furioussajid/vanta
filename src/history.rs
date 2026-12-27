@@ -1,6 +1,6 @@
 //! Play time and last played dates: GOG Galaxy's records, Steam's own counter and our own log.
 //! Galaxy's database is only ever read.
-use crate::{config, library::{self, Game}, win};
+use crate::{config::{self, OwnTime}, epic, library::{self, Game}, win};
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +12,8 @@ pub struct Past {
     pub key: String, pub name: String, pub minutes: u32, pub last: i64,
     /// Program file Galaxy starts for it, if one is set.
     pub exe: String,
-    pub about: String, pub genres: Vec<String>, pub developers: Vec<String>, pub publishers: Vec<String>, pub released: i64, pub score: f32,
+    pub about: String, pub genres: Vec<String>, pub developers: Vec<String>, pub publishers: Vec<String>, pub released: i64, pub score: f32, /// Average of all Galaxy players, in minutes.
+    pub average: u32,
     pub cover: String, pub wide: String, pub steam: String,
 }
 
@@ -26,9 +27,12 @@ pub struct Played {
 }
 
 #[derive(Default, Debug)]
-pub struct History { pub past: Vec<Past>, pub played: Vec<Played>, steam: HashMap<String, (u32, i64)> }
+pub struct History { pub past: Vec<Past>, pub played: Vec<Played>, epic: HashMap<String, u64>, steam: HashMap<String, (u32, i64)> }
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct Stats { pub minutes: u32, pub last: i64, pub sessions: u32, pub galaxy: bool, pub steam: bool, pub own: bool }
+pub struct Stats { pub minutes: u32, pub last: i64, pub sessions: u32, pub galaxy: bool, pub steam: bool, pub own: bool, pub epic: bool, pub typed: bool }
+impl Stats {
+    pub fn source(&self) -> &'static str { if self.typed { "set by you" } else if self.epic { "Epic Games" } else if self.steam { "Steam" } else if self.galaxy { "GOG Galaxy" } else if self.own { "counted by Vanta" } else { "" } }
+}
 
 // ---- Galaxy ----------------------------------------------------------------
 fn galaxy_file() -> PathBuf { PathBuf::from(std::env::var_os("ProgramData").unwrap_or_default()).join(r"GOG.com\Galaxy\storage\galaxy-2.0.db") }
@@ -102,7 +106,7 @@ fn galaxy(file: &Path) -> Option<Vec<Past>> {
         .into_iter().map(|r| (r[0].clone(), Past { key: r[0].clone(), minutes: r[1].parse().unwrap_or(0), last: utc(&r[2]).unwrap_or(0), ..Default::default() })).collect();
     for r in d.rows(TASKS).unwrap_or_default() { if let Some(p) = all.get_mut(&r[0]) { p.exe = r[1].clone(); } }
     // "original" is what Galaxy knew first; the plain one, if there, has the user's changes.
-    let types = "'originalTitle','originalMeta','originalImages','summary','allGameReleases','title','meta'";
+    let types = "'originalTitle','originalMeta','originalImages','summary','allGameReleases','title','meta','myFriendsActivity'";
     for r in d.rows(&format!("select p.releaseKey, t.type, p.value from GamePieces p join GamePieceTypes t on t.id = p.gamePieceTypeId where t.type in ({types}) and p.releaseKey in {wanted} order by t.type like 'original%' desc"))? {
         let (Some(p), Ok(v)) = (all.get_mut(&r[0]), serde_json::from_str::<Value>(&r[2])) else { continue };
         let list = |k: &str| v[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
@@ -112,6 +116,7 @@ fn galaxy(file: &Path) -> Option<Vec<Past>> {
             "summary" => p.about = word("summary"),
             "originalImages" => (p.cover, p.wide) = (word("verticalCover"), word("background")),
             "allGameReleases" => p.steam = list("releases").iter().find_map(|k| k.strip_prefix("steam_").filter(|n| n.parse::<u32>().is_ok())).unwrap_or_default().into(),
+            "myFriendsActivity" => p.average = v["game_stats"]["average_game_time"].as_u64().unwrap_or(0) as u32,
             _ => {
                 for (to, k) in [(&mut p.genres, "genres"), (&mut p.developers, "developers"), (&mut p.publishers, "publishers")] { let l = list(k); if !l.is_empty() { *to = l; } }
                 if let Some(d) = v["releaseDate"].as_i64() { p.released = d; }
@@ -122,9 +127,8 @@ fn galaxy(file: &Path) -> Option<Vec<Past>> {
     let mut out: Vec<Past> = all.into_values().filter(|p| !p.name.is_empty()).collect();
     out.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.name.cmp(&b.name)));
     // Two games with one name, such as God of War, get their year.
-    let year = |t: i64| (t > 0).then(|| civil(t.div_euclid(86400)).0);
     let names: Vec<String> = out.iter().map(|p| p.name.to_lowercase()).collect();
-    for (i, p) in out.iter_mut().enumerate() { if names.iter().enumerate().any(|(j, n)| i != j && *n == names[i]) && let Some(y) = year(p.released) { p.name += &format!(" ({y})"); } }
+    for (i, p) in out.iter_mut().enumerate() { if names.iter().enumerate().any(|(j, n)| i != j && *n == names[i]) && p.released > 0 { p.name += &format!(" ({})", year(p.released)); } }
     Some(out)
 }
 
@@ -190,12 +194,12 @@ impl History {
                 if let Ok(b) = fs::read(u.path().join(r"config\localconfig.vdf")) { steam_times(&String::from_utf8_lossy(&b), &mut steam); }
             }
         }
-        Self { past: galaxy(&galaxy_file()).unwrap_or_default(), played: log(), steam }
+        Self { past: galaxy(&galaxy_file()).unwrap_or_default(), played: log(), epic: epic::times().all, steam }
     }
     /// Changes whenever something was played or the log grew.
     pub fn stamp() -> Vec<Option<SystemTime>> {
         let db = galaxy_file();
-        [db.clone(), PathBuf::from(format!("{}-wal", db.display())), config::data_dir().join(LOG)].iter().map(|p| fs::metadata(p).ok()?.modified().ok()).collect()
+        [db.clone(), PathBuf::from(format!("{}-wal", db.display())), config::data_dir().join(LOG), config::data_dir().join(epic::TIMES)].iter().map(|p| fs::metadata(p).ok()?.modified().ok()).collect()
     }
     pub fn record(&self, g: &Game) -> Option<&Past> {
         match g.id.strip_prefix("Past:") { Some(k) => self.past.iter().find(|p| p.key == k), None => record(&self.past, g) }
@@ -206,25 +210,39 @@ impl History {
         v.sort_by_key(|p| -p.start);
         v
     }
-    pub fn stats(&self, g: &Game) -> Stats {
+    pub fn stats(&self, g: &Game, typed: Option<&OwnTime>) -> Stats {
         let (rec, own) = (self.record(g), self.sessions(g));
         let steam = g.id.strip_prefix("Steam:").and_then(|n| self.steam.get(n)).copied().unwrap_or_default();
+        let epic = g.id.strip_prefix("Epic:").and_then(|n| self.epic.get(n)).map_or(0, |s| (s / 60) as u32);
         let galaxy = rec.map_or(0, |r| r.minutes);
         let extra = own.iter().filter(|p| !p.counted).map(|p| p.secs).sum::<u32>() / 60;
-        // Steam counts every start of its games, so its number already holds the others.
-        let minutes = (galaxy + extra).max(steam.0);
-        let from_steam = steam.0 > 0 && steam.0 >= galaxy + extra;
-        Stats { minutes, last: rec.map_or(0, |r| r.last).max(steam.1).max(own.first().map_or(0, |p| p.start + p.secs as i64)), sessions: own.len() as u32, galaxy: galaxy > 0 && !from_steam, steam: from_steam, own: extra > 0 && !from_steam }
+        let mut last = rec.map_or(0, |r| r.last).max(steam.1).max(own.first().map_or(0, |p| p.start + p.secs as i64));
+        if last == 0 { last = unreal_last(&g.exe); }
+        let base = Stats { last, sessions: own.len() as u32, ..Default::default() };
+        // The store counts every start of its games, so its number already holds the others.
+        let store = steam.0.max(epic);
+        if store > 0 && store >= galaxy + extra { return Stats { minutes: store, steam: steam.0 >= epic, epic: epic > steam.0, ..base }; }
+        if let Some(o) = typed { return Stats { minutes: o.minutes + own.iter().filter(|p| p.start >= o.at).map(|p| p.secs).sum::<u32>() / 60, typed: true, ..base }; }
+        Stats { minutes: galaxy + extra, galaxy: galaxy > 0, own: extra > 0, ..base }
     }
     /// Every game with a history: Galaxy's, and those only Vanta saw. Installed ones come as themselves.
     pub fn all(&self, games: &[Game]) -> Vec<Game> {
         let away = |id: &str, name: &str| Game { id: format!("Past:{id}"), name: name.into(), store: "Past".into(), dir: String::new(), launch: String::new(), exe: String::new(), anti_cheat: false };
-        let mut out: Vec<Game> = games.iter().filter(|g| { let s = self.stats(g); s.minutes > 0 || s.last > 0 || self.record(g).is_some() }).cloned().collect();
+        let mut out: Vec<Game> = games.iter().filter(|g| { let s = self.stats(g, None); s.minutes > 0 || s.last > 0 || self.record(g).is_some() }).cloned().collect();
         let here: Vec<&str> = games.iter().filter_map(|g| self.record(g)).map(|p| p.key.as_str()).collect();
         out.extend(self.past.iter().filter(|p| !here.contains(&p.key.as_str())).map(|p| away(&p.key, &p.name)));
         for p in &self.played { if !games.iter().any(|g| g.id == p.id) && !out.iter().any(|g| library::same_game(&g.name, &p.name)) { out.push(away(&p.id, &p.name)); } }
         out
     }
+}
+
+/// Games made with Unreal write a log in a folder named after the project. Its time is the last time played.
+fn unreal_last(exe: &str) -> i64 {
+    let p = Path::new(exe);
+    let project = p.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Binaries"))).and_then(|b| b.parent()?.file_name()).or(p.file_stem());
+    let (Some(n), Some(local)) = (project, std::env::var_os("LOCALAPPDATA")) else { return 0 };
+    fs::read_dir(Path::new(&local).join(n).join(r"Saved\Logs")).into_iter().flatten().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "log"))
+        .filter_map(|f| f.metadata().ok()?.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).max().unwrap_or(0)
 }
 
 // ---- dates -----------------------------------------------------------------
@@ -248,7 +266,7 @@ fn days(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 /// "2026-12-27 19:58:23" in world time.
-fn utc(s: &str) -> Option<i64> {
+pub fn utc(s: &str) -> Option<i64> {
     let n: Vec<i64> = s.split(['-', ' ', ':', 'T']).map(|x| x.split('.').next().unwrap_or("").parse().ok()).collect::<Option<_>>()?;
     if n.len() < 6 { return None; }
     Some(days(n[0], n[1], n[2]) * 86400 + n[3] * 3600 + n[4] * 60 + n[5])
@@ -266,6 +284,7 @@ fn shift(t: i64) -> i64 {
 /// The same text, but by this PC's clock.
 pub fn local(s: &str) -> Option<i64> { let t = utc(s)?; Some(t - shift(t - shift(t))) }
 
+pub fn year(t: i64) -> i64 { civil(t.div_euclid(86400)).0 }
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 /// "Today", "Yesterday", "3 days ago" or "14 March 2026".
 pub fn day_text(t: i64) -> String {
@@ -299,16 +318,20 @@ mod tests {
         let p = |k: &str, n: &str, m, last, exe: &str| Past { key: k.into(), name: n.into(), minutes: m, last, exe: exe.into(), ..Default::default() };
         let s = |id: &str, n: &str, start, secs, counted| Played { id: id.into(), name: n.into(), start, secs, counted };
         let h = History { past: vec![p("g1", "The Witcher 3: Wild Hunt — Remastered", 100, 50, r"F:\W\w.exe"), p("g2", "God of War Ragnarök", 40, 70, ""), p("g3", "Raft", 0, 0, "")],
-            played: vec![s("Manual:w", "W", 1000, 1200, false), s("Manual:w", "W", 9000, 600, true), s("Manual:gone", "Old Game", 5, 120, false)], steam: HashMap::from([("7".into(), (500, 80))]) };
+            played: vec![s("Manual:w", "W", 1000, 1200, false), s("Manual:w", "W", 9000, 600, true), s("Manual:gone", "Old Game", 5, 120, false)], epic: HashMap::from([("Fortnite".into(), 108_000)]), steam: HashMap::from([("7".into(), (500, 80))]) };
         let w = game("Manual:w", "W", r"f:\w\W.exe");
-        assert_eq!(h.stats(&w), Stats { minutes: 120, last: 9600, sessions: 2, galaxy: true, steam: false, own: true });
-        assert_eq!(h.stats(&game("Steam:7", "Seven", "")).minutes, 500);
+        assert_eq!(h.stats(&w, None), Stats { minutes: 120, last: 9600, sessions: 2, galaxy: true, own: true, ..Default::default() });
+        assert_eq!(h.stats(&game("Steam:7", "Seven", ""), None).minutes, 500);
+        let e = h.stats(&game("Epic:Fortnite", "Fortnite", ""), Some(&OwnTime { minutes: 60, at: 0 }));
+        assert_eq!((e.minutes, e.source()), (1800, "Epic Games"));
+        // Typed at time 5000: only the session after it is added.
+        assert_eq!(h.stats(&w, Some(&OwnTime { minutes: 600, at: 5000 })).minutes, 610);
         // A longer name is another game.
         assert!(h.record(&game("Manual:x", "God of War", "")).is_none());
         let all = h.all(std::slice::from_ref(&w));
         assert_eq!(all.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["Manual:w", "Past:g2", "Past:g3", "Past:Manual:gone"]);
-        assert_eq!(h.stats(&all[1]).minutes, 40);
-        assert_eq!(h.stats(&all[3]).minutes, 2);
+        assert_eq!(h.stats(&all[1], None).minutes, 40);
+        assert_eq!(h.stats(&all[3], None).minutes, 2);
     }
     #[test]
     fn reads_steam_times() {

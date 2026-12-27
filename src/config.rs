@@ -80,6 +80,10 @@ pub struct Start {
     pub args: String,
 }
 
+/// Play time typed in by the user, true at that moment. Later sessions are added.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct OwnTime { pub minutes: u32, pub at: i64 }
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Pinned { pub name: String, pub target: String }
 
@@ -149,6 +153,10 @@ pub struct Config {
     pub removed_games: Vec<Removed>,
     /// Start choices by game id. Games that start the normal way are not listed.
     pub starts: std::collections::BTreeMap<String, Start>,
+    /// Play time set by hand, by game id.
+    pub own_times: std::collections::BTreeMap<String, OwnTime>,
+    /// Two letters for the country whose Steam prices are shown. Empty: the one set in Windows.
+    pub price_region: String,
     /// Ids of the launchers on the Games page.
     pub launchers: Vec<String>,
     /// Launchers added by hand.
@@ -177,7 +185,7 @@ impl Default for Config {
                 Pinned { name: "YouTube".into(), target: "https://www.youtube.com".into() },
                 Pinned { name: "Discord".into(), target: "discord:".into() },
             ],
-            manual_games: vec![], removed_games: vec![], starts: Default::default(), launchers: ["com.epicgames.launcher", "steam", "goggalaxy"].map(|l| format!("Launcher:{l}")).into(), own_launchers: vec![], gemini_key: String::new(), gemini_model: "gemini-flash-latest".into(), hints_only: false, send_screenshot: true,
+            manual_games: vec![], removed_games: vec![], starts: Default::default(), own_times: Default::default(), price_region: String::new(), launchers: ["com.epicgames.launcher", "steam", "goggalaxy"].map(|l| format!("Launcher:{l}")).into(), own_launchers: vec![], gemini_key: String::new(), gemini_model: "gemini-flash-latest".into(), hints_only: false, send_screenshot: true,
         }
     }
 }
@@ -186,12 +194,16 @@ pub const OVERLAY_ITEMS: &[&str] = &["1% low", "Frame graph", "CPU", "GPU", "RAM
 
 impl Config {
     pub fn shows(&self, item: &str) -> bool { !self.overlay_hide.iter().any(|x| x == item) }
+    pub fn region(&self) -> String {
+        let ok = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic());
+        Some(self.price_region.to_uppercase()).filter(|r| ok(r)).or_else(|| crate::win::reg_string(false, r"Control Panel\International\Geo", "Name").filter(|r| ok(r))).unwrap_or_else(|| "US".into())
+    }
     /// Sound level, 0 when sound is off.
     pub fn level(&self) -> f32 { if self.sound { self.volume } else { 0.0 } }
     /// Default settings, keeping what the user added: games, apps, keys and folders.
     pub fn reset(&self) -> Self {
         let c = self.clone();
-        Self { apps: c.apps, services: c.services, last_game: c.last_game, clips_dir: c.clips_dir, phone: c.phone, phone_port: c.phone_port, phone_token: c.phone_token, pinned: c.pinned, manual_games: c.manual_games, removed_games: c.removed_games, starts: c.starts, launchers: c.launchers, own_launchers: c.own_launchers, gemini_key: c.gemini_key, gemini_model: c.gemini_model, autostart: c.autostart, ..Self::default() }
+        Self { apps: c.apps, services: c.services, last_game: c.last_game, clips_dir: c.clips_dir, phone: c.phone, phone_port: c.phone_port, phone_token: c.phone_token, pinned: c.pinned, manual_games: c.manual_games, removed_games: c.removed_games, starts: c.starts, own_times: c.own_times, price_region: c.price_region, launchers: c.launchers, own_launchers: c.own_launchers, gemini_key: c.gemini_key, gemini_model: c.gemini_model, autostart: c.autostart, ..Self::default() }
     }
     pub fn load() -> Self {
         let mut c: Config = load("config.json").unwrap_or_default();

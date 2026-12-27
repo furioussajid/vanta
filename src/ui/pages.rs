@@ -1,7 +1,6 @@
 //! One function per page.
 use super::{App, Data, Page, art::{self, Kind}, look::*};
-use super::play::glow;
-use crate::{analysis::Report, config::*, core::Cmd, gaming::{Advice, RunningApp}, history::{clock_text, date_text, day_text, length_text}, library::Game, win};
+use crate::{analysis::Report, config::*, core::Cmd, gaming::{Advice, RunningApp}, history::{day_text, length_text}, library::Game, win};
 use egui::*;
 
 fn n(v: Option<f32>, unit: &str) -> String { v.map_or("--".into(), |v| format!("{v:.0}{unit}")) }
@@ -64,7 +63,7 @@ impl App {
     }
 
     /// Lets the user choose a program file. The answer arrives in `picked`.
-    fn choose_file(&mut self, ctx: &Context, what: PickFor) {
+    pub fn choose_file(&mut self, ctx: &Context, what: PickFor) {
         self.pick_for = what;
         let (slot, ctx) = (self.picked.clone(), ctx.clone());
         std::thread::spawn(move || if let Some(p) = win::pick_exe() { *slot.lock().unwrap() = Some(p); ctx.request_repaint(); });
@@ -94,8 +93,8 @@ impl App {
         self.changed(true);
     }
     fn all_launchers(&self) -> Vec<Game> { self.launchers.iter().cloned().chain(self.cfg.own_launchers.iter().map(crate::library::own_launcher)).collect() }
-    fn play_game(&mut self, id: &str) { self.fx.ignite(self.cfg.level()); self.options = None; self.open = None; self.page = Page::Play; self.cmd(Cmd::Launch { id: id.into() }); }
-    fn remove_game(&mut self, g: &Game) {
+    pub fn play_game(&mut self, id: &str) { self.fx.ignite(self.cfg.level()); self.options = None; self.open = None; self.page = Page::Play; self.cmd(Cmd::Launch { id: id.into() }); }
+    pub fn remove_game(&mut self, g: &Game) {
         self.cfg.removed_games.push(Removed { id: g.id.clone(), name: g.name.clone() });
         self.options = None;
         self.open = None;
@@ -211,39 +210,12 @@ impl App {
                 if past && here { badge(ui, t, q.left_top() + vec2(1.0, 1.0), "Installed"); }
                 line(ui, &g.name, bold(17.0), t.text, pos2(q.left(), q.bottom() + 17.0), w);
                 let s = self.shelf.of(g);
-                let s = match (s.minutes, s.last) { (0, 0) => if past { "No time recorded".to_string() } else { "Not played yet".into() }, (0, l) => day_text(l), (m, 0) => length_text(m), (m, l) => format!("{}, {}", length_text(m), day_text(l).to_lowercase_first()) };
+                let s = match (s.minutes, s.last) { (0, 0) => if g.store == "Epic" && !crate::epic::signed_in() { "Play time is on Epic".to_string() } else if past { "No time recorded".into() } else { "Not played yet".into() }, (0, l) => day_text(l), (m, 0) => length_text(m), (m, l) => format!("{}, {}", length_text(m), day_text(l).to_lowercase_first()) };
                 line(ui, &s, FontId::proportional(13.0), t.dim, pos2(q.left(), q.bottom() + 37.0), w);
             }
         }
     }
 
-    /// The game's wide picture with its name on it. Darker where words sit.
-    fn banner(&mut self, ui: &mut Ui, t: &Skin, g: &Game, r: Rect) {
-        let rad = t.radius.min(16);
-        let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-        p.rect_filled(r, rad, t.card);
-        let x = self.art.get(ui.ctx(), g, Kind::Hero);
-        let k = ui.ctx().animate_bool(Id::unique(("banner", &g.id)), x.is_some());
-        if let Some(x) = x {
-            let s = x.resolution_vec2();
-            let z = (r.width() / s.x).max(r.height() / s.y);
-            // Faces and logos sit in the upper part of most wide pictures.
-            let show = r.size() / (s * z);
-            let uv = Rect::from_min_size(pos2((1.0 - show.x) / 2.0, (1.0 - show.y) * 0.3), show);
-            Image::new(&x).uv(uv).tint(Color32::WHITE.gamma_multiply(k)).corner_radius(rad).paint_at(ui, r);
-        } else { glow(&p, r.right_center(), r.height() * 1.4, t.accent.gamma_multiply(0.16)); }
-        let (dark, clear) = (t.bg.gamma_multiply(0.94), Color32::TRANSPARENT);
-        let shade = |a: Rect, c: [Color32; 4]| {
-            let mut m = Mesh::default();
-            for (q, c) in [a.left_top(), a.right_top(), a.left_bottom(), a.right_bottom()].into_iter().zip(c) { m.colored_vertex(q, c); }
-            m.add_triangle(0, 1, 2);
-            m.add_triangle(1, 2, 3);
-            p.add(m);
-        };
-        shade(r.with_max_x(r.left() + r.width() * 0.62), [dark.gamma_multiply(0.75), clear, dark, clear]);
-        shade(r.with_min_y(r.bottom() - r.height() * 0.55), [clear, clear, dark, dark.gamma_multiply(0.8)]);
-        p.rect_stroke(r, rad, Stroke::new(1.0, t.line.gamma_multiply(0.8)), StrokeKind::Inside);
-    }
     /// The game played last, large at the top.
     fn latest(&mut self, ui: &mut Ui, t: &Skin, g: &Game) {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 216.0), Sense::click());
@@ -261,74 +233,6 @@ impl App {
             if ui.button("Game page").clicked() { hit = true; self.open = Some(g.id.clone()); }
         }));
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !hit { self.open = Some(g.id.clone()); }
-    }
-
-    /// One game: play it, its times, and what it is.
-    fn game_page(&mut self, ui: &mut Ui, t: &Skin, d: &Data, g: &Game) {
-        let here = g.store != "Past";
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 290.0), Sense::hover());
-        self.banner(ui, t, g, r);
-        let x = r.left() + 26.0;
-        ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(r.min + vec2(16.0, 16.0), vec2(120.0, 34.0)))).scope(|ui| if ui.button("Back").clicked() { self.open = None; });
-        line(ui, &g.name, hero(40.0), t.text, pos2(x, r.bottom() - 98.0), r.width() - 52.0);
-        ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(x, r.bottom() - 58.0), vec2(r.width() - 52.0, 36.0)))).scope(|ui| ui.horizontal(|ui| {
-            if here {
-                if d.live.game.as_ref() == Some(&g.name) { ui.label(RichText::new("Playing now").font(bold(18.0)).color(t.accent)); } else if t.primary(ui, "  Play  ").clicked() { self.play_game(&g.id); }
-                if ui.button("Options").on_hover_text("How it starts, its picture and name").clicked() { self.options = Some(g.id.clone()); }
-            } else {
-                if t.primary(ui, "Add its program file").on_hover_text("If it is installed on this PC, choose its program to play it from here").clicked() { self.choose_file(ui.ctx(), PickFor::Past); }
-                if ui.button("Change artwork").clicked() { self.picker = Some(Picker::new(ui.ctx(), g, Kind::Cover)); }
-            }
-            if ui.button("Remove").on_hover_text(if here { "Takes it off the Games page. It stays installed." } else { "Hides it here. Its history stays." }).clicked() { self.remove_game(g); }
-            if !here { ui.label(RichText::new("Not installed, or not found on this PC").color(t.text)); }
-        }));
-        let s = self.shelf.of(g);
-        let h = self.shelf.history().clone();
-        let mine = h.sessions(g);
-        // A report belongs to a session when both began in the same moment.
-        let report = |p: &crate::history::Played| d.reports.iter().find(|r| !r.benchmark && crate::history::local(&r.when).is_some_and(|w| (w - p.start).abs() <= 5));
-        let from = match (s.steam, s.galaxy, s.own) { (true, ..) => "Play time from Steam.", (_, true, true) => "Play time from GOG Galaxy, plus sessions only Vanta saw.", (_, true, _) => "Play time from GOG Galaxy.", (.., true) => "Counted by Vanta.", _ => "" };
-        t.section(ui, "Your stats", from, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 40.0;
-                stat(ui, t, "Last played", day_text(s.last), t.accent);
-                stat(ui, t, "Total time", if s.minutes == 0 && s.last == 0 { "--".into() } else { length_text(s.minutes) }, t.text);
-                if let Some(p) = mine.first() { stat(ui, t, "Last session", length_text(p.secs / 60), t.text); }
-                if let Some(r) = mine.iter().find_map(|p| report(p)).filter(|r| r.fps > 0.0) { stat(ui, t, "FPS last time", fps(r.fps), t.text); }
-            });
-            let clips = d.clips.iter().filter(|c| art::plain(&c.game) == art::plain(&g.name)).count();
-            if clips > 0 && ui.button(format!("Replays ({clips})")).clicked() { self.page = Page::Replays; }
-        });
-        if !mine.is_empty() {
-            t.section(ui, "Sessions", "Recorded by Vanta since it was installed.", |ui| for p in mine.iter().take(6) {
-                ui.horizontal(|ui| {
-                    cell(ui, 170.0, RichText::new(day_text(p.start)).font(bold(17.0)));
-                    cell(ui, 80.0, RichText::new(clock_text(p.start)).color(t.dim));
-                    cell(ui, 90.0, length_text(p.secs / 60));
-                    if let Some(r) = report(p) {
-                        cell(ui, 90.0, RichText::new(if r.fps > 0.0 { format!("{:.0} FPS", r.fps) } else { String::new() }).color(t.dim));
-                        if ui.button("Report").clicked() { self.report = Some(r.id.clone()); self.page = Page::Reports; }
-                    }
-                });
-            });
-        }
-        let web = self.infos.get(ui.ctx(), g, self.cfg.art_web).cloned();
-        let rec = h.record(g);
-        let busy = web.is_none();
-        let web = web.unwrap_or_default();
-        // Galaxy's text shows at once and stays, so nothing jumps when the web answers.
-        let (about, source) = match rec.filter(|p| !p.about.is_empty()) { Some(p) => (p.about.clone(), "GOG Galaxy"), None => (web.about.clone(), web.from.as_str()) };
-        let pick = |a: Option<&Vec<String>>, b: &Vec<String>| a.filter(|a| !a.is_empty()).unwrap_or(b).iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-        let facts = [("Genre", pick(rec.map(|p| &p.genres), &web.genres)), ("Developer", pick(rec.map(|p| &p.developers), &web.developers)), ("Publisher", pick(rec.map(|p| &p.publishers), &web.publishers)),
-            ("Released", rec.filter(|p| p.released > 0).map_or(web.released.clone(), |p| date_text(p.released))),
-            ("Critics", match rec.map_or(0, |p| p.score.round() as u32).max(if rec.is_some_and(|p| p.score > 0.0) { 0 } else { web.score }) { 0 => String::new(), s => format!("{s} out of 100") })];
-        t.section(ui, "About", &if source.is_empty() { String::new() } else { format!("From {source}.") }, |ui| {
-            if about.is_empty() { t.dim(ui, if busy { "Looking it up" } else if self.cfg.art_web { "Nothing found for this name. A clearer name under Options may help." } else { "Turn on web artwork and game info in Settings to see a description." }); }
-            else { ui.add(Label::new(RichText::new(about).size(16.0)).wrap()); }
-            ui.vertical(|ui| { ui.spacing_mut().item_spacing.y = 3.0; for (n, v) in facts.iter().filter(|f| !f.1.is_empty()) { ui.horizontal(|ui| { ui.spacing_mut().interact_size.y = 24.0; cell(ui, 110.0, RichText::new(*n).color(t.dim)); ui.label(v); }); } });
-            let steam = if web.steam.is_empty() { rec.map_or("", |p| &p.steam) } else { &web.steam };
-            if !steam.is_empty() && ui.button("Open its Steam page").clicked() { let u = format!("https://store.steampowered.com/app/{steam}"); std::thread::spawn(move || win::shell_open(&u, "", false)); }
-        });
     }
 
     fn removed(&mut self, ui: &mut Ui, t: &Skin) {
@@ -407,7 +311,37 @@ impl App {
             }
             if ui.button("Change artwork").clicked() { self.picker = Some(Picker::new(ui.ctx(), g, Kind::Cover)); }
         });
+        t.section(ui, "Play time", "Sessions played from now on are added to it.", |ui| {
+            let s = self.shelf.of(g);
+            t.dim(ui, if s.minutes > 0 { format!("{}, {}.", length_text(s.minutes), s.source()) } else { "Nothing known yet.".into() });
+            if g.store == "Epic" { self.epic_account(ui, t); }
+            if !s.steam && !s.epic {
+                let id = Id::unique(("hours", &g.id));
+                let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+                ui.horizontal(|ui| {
+                    cell(ui, 130.0, "Hours played");
+                    if field(ui, TextEdit::singleline(&mut text).hint_text("For example 30").desired_width(130.0)).changed() { ui.data_mut(|d| d.insert_temp(id, text.clone())); }
+                    let hours = text.trim().replace(',', ".").parse::<f32>().ok().filter(|h| (0.0..=100_000.0).contains(h));
+                    if ui.add_enabled(hours.is_some(), Button::new("Set")).clicked() && let Some(h) = hours {
+                        self.cfg.own_times.insert(g.id.clone(), OwnTime { minutes: (h * 60.0).round() as u32, at: crate::history::now() });
+                        ui.data_mut(|d| d.remove::<String>(id));
+                        self.changed(true);
+                    }
+                    if self.cfg.own_times.contains_key(&g.id) && ui.button("Clear").clicked() { self.cfg.own_times.remove(&g.id); self.changed(true); }
+                });
+            }
+        });
         t.section(ui, "Remove", "The game stays installed.", |ui| if ui.button("Remove from Vanta").clicked() { self.remove_game(g); });
+    }
+
+    /// Signing in to Epic for its play times.
+    fn epic_account(&mut self, ui: &mut Ui, t: &Skin) {
+        let (on, times) = (crate::epic::signed_in(), crate::epic::times());
+        ui.horizontal(|ui| {
+            if on && !times.expired { ui.label("Epic Games is connected"); if ui.button("Disconnect").clicked() { crate::epic::sign_out(); } }
+            else if t.primary(ui, if times.expired { "Sign in to Epic again" } else { "Connect Epic Games" }).clicked() { crate::core::spawn_self("--epic-sign-in"); }
+        });
+        if !on { t.dim(ui, "You sign in on Epic's own page. Vanta does not see your password and only reads play times."); }
     }
 
     /// A store app: its icon, name and how many of its games are here. True: open it. False: take it off the page.
@@ -1009,6 +943,16 @@ impl App {
             t.dim(ui, format!("{} games, {} added by you.", d.games.len(), self.cfg.manual_games.len()));
             ui.horizontal(|ui| { if ui.button("Find new games").clicked() { self.launchers = crate::library::launchers(); self.cmd(Cmd::Rescan); } if ui.button("Open Games").clicked() { self.page = Page::Library; } });
         });
+        t.section(ui, "Epic Games", "Play time of your Epic games.", |ui| self.epic_account(ui, t));
+        t.section(ui, "Steam prices", "Shown on the page of a game.", |ui| {
+            ui.horizontal(|ui| {
+                cell(ui, 130.0, "Country");
+                let mut c = self.cfg.price_region.clone();
+                let hint = Config { price_region: String::new(), ..self.cfg.clone() }.region();
+                if field(ui, TextEdit::singleline(&mut c).char_limit(2).hint_text(hint).desired_width(60.0)).changed() { self.cfg.price_region = c.to_uppercase(); if c.len() != 1 { self.infos.forget(); } self.changed(true); }
+                t.dim(ui, "Two letters, such as US, GB or BD.");
+            });
+        });
         let mut h = false;
         t.section(ui, "Anti-cheat", "Automatic covers Fortnite, FC 26 and other known games.", |ui| h |= choice(ui, "Mode", &mut self.cfg.anti_cheat, &[(AntiCheat::Auto, "Automatic"), (AntiCheat::On, "Always on"), (AntiCheat::Off, "Off")]));
         self.changed(h);
@@ -1086,7 +1030,7 @@ fn short(s: &str, n: usize) -> String { if s.chars().count() <= n { s.into() } e
 /// "Yesterday" inside a sentence.
 trait Lower { fn to_lowercase_first(&self) -> String; }
 impl Lower for String { fn to_lowercase_first(&self) -> String { if self.starts_with(['T', 'Y', 'N']) { self.to_lowercase() } else { self.clone() } } }
-fn line(ui: &Ui, s: &str, font: FontId, col: Color32, at: Pos2, room: f32) {
+pub fn line(ui: &Ui, s: &str, font: FontId, col: Color32, at: Pos2, room: f32) {
     let mut job = text::LayoutJob::simple(s.into(), font, col, room);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -1097,7 +1041,7 @@ fn line(ui: &Ui, s: &str, font: FontId, col: Color32, at: Pos2, room: f32) {
 /// Choosing a web picture for one game.
 pub struct Picker { game: Game, kind: Kind, words: String, search: art::Search, pics: Vec<(TextureHandle, String, String, &'static str, u8)>, sorted: bool, saving: Option<std::sync::mpsc::Receiver<bool>>, failed: bool }
 impl Picker {
-    fn new(ctx: &Context, g: &Game, kind: Kind) -> Self { let words = art::plain(&g.name); Self::with(ctx, g, kind, words) }
+    pub fn new(ctx: &Context, g: &Game, kind: Kind) -> Self { let words = art::plain(&g.name); Self::with(ctx, g, kind, words) }
     fn with(ctx: &Context, g: &Game, kind: Kind, words: String) -> Self { Self { game: g.clone(), kind, search: art::search(ctx, &words, kind), words, pics: vec![], sorted: false, saving: None, failed: false } }
 }
 

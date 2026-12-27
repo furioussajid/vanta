@@ -30,7 +30,8 @@ impl Drop for Canvas { fn drop(&mut self) { unsafe { SelectObject(self.dc, self.
 
 struct Open { window: Window, hwnd: HWND, state: State, info: ViewportInfo, canvas: Option<Canvas>, shown: Option<(Vec<ClippedShape>, f32)>, actions: Vec<ActionRequested>, visible: bool }
 type Start<P> = Box<dyn FnOnce(&Context) -> P>;
-struct Runner<P> { ctx: Context, builder: ViewportBuilder, start: Option<Start<P>>, pages: Option<P>, open: Option<Open>, painter: Painter, deltas: TexturesDelta, next: Option<Instant>, last: Instant, gap: Duration }
+struct Runner<P> { ctx: Context, builder: ViewportBuilder, start: Option<Start<P>>, pages: Option<P>, open: Option<Open>, painter: Painter, deltas: TexturesDelta, next: Option<Instant>, last: Instant, gap: Duration, /// For tests: the window stays hidden and its picture goes to this file.
+    snap: Option<std::ffi::OsString>, unsaved: bool, saved: Instant }
 
 /// Opens the window and returns when it is closed.
 pub fn run<P: Pages>(builder: ViewportBuilder, start: impl FnOnce(&Context) -> P + 'static) {
@@ -38,7 +39,7 @@ pub fn run<P: Pages>(builder: ViewportBuilder, start: impl FnOnce(&Context) -> P
     let ctx = Context::default();
     let proxy = el.create_proxy();
     ctx.set_request_repaint_callback(move |i| if let Some(t) = Instant::now().checked_add(i.delay) { let _ = proxy.send_event(t); });
-    let _ = el.run_app(&mut Runner { ctx, builder, start: Some(Box::new(start)), pages: None, open: None, painter: Painter::default(), deltas: TexturesDelta::default(), next: None, last: Instant::now(), gap: Duration::from_millis(8) });
+    let _ = el.run_app(&mut Runner { ctx, builder, start: Some(Box::new(start)), pages: None, open: None, painter: Painter::default(), deltas: TexturesDelta::default(), next: None, last: Instant::now(), gap: Duration::from_millis(8), snap: std::env::var_os("VANTA_SNAP"), unsaved: false, saved: Instant::now() });
 }
 
 impl<P: Pages> Runner<P> {
@@ -73,11 +74,13 @@ impl<P: Pages> Runner<P> {
         let size = o.window.inner_size();
         let (w, h) = (size.width as i32, size.height as i32);
         if w > 0 && h > 0 && o.window.is_minimized() != Some(true) {
-            let mut all = self.painter.update(&self.deltas);
+            let pics = self.painter.update(&self.deltas);
+            // Letters live in the first picture, and they are everywhere.
+            let mut all = pics.contains(&egui::TextureId::default());
             if o.canvas.as_ref().is_none_or(|c| (c.w, c.h) != (w, h)) { o.canvas = Canvas::new(w, h); all = true; }
             let scale = out.pixels_per_point;
             let whole = Area { l: 0, t: 0, r: w, b: h };
-            let dirty = match &o.shown { Some((s, k)) if !all && *k == scale => changed(s, &out.shapes, scale, w, h), _ => Some(whole) };
+            let dirty = match &o.shown { Some((s, k)) if !all && *k == scale => changed(s, &out.shapes, &pics, scale, w, h), _ => Some(whole) };
             if let (Some(c), Some(a)) = (&mut o.canvas, dirty) {
                 o.shown = Some((out.shapes.clone(), scale));
                 let list = self.ctx.tessellate(out.shapes, scale);
@@ -85,11 +88,21 @@ impl<P: Pages> Runner<P> {
                 // Right after the screen was refreshed, so a half-copied picture is never seen.
                 if o.visible { let t = Instant::now(); unsafe { DwmFlush() }; waited = t.elapsed(); }
                 c.show(o.hwnd, a);
+                self.unsaved = self.snap.is_some();
+            }
+            // Four times a second at most, so saving does not count as work of the window.
+            if self.unsaved && let (Some(f), Some(c)) = (&self.snap, &mut o.canvas) {
+                if self.saved.elapsed() > Duration::from_millis(250) {
+                    let mut b = [w as u32, h as u32].map(u32::to_le_bytes).concat();
+                    b.extend(c.pixels().iter().flat_map(|p| p.to_le_bytes()));
+                    let _ = std::fs::write(f, b);
+                    (self.unsaved, self.saved) = (false, Instant::now());
+                } else { self.ctx.request_repaint_after(Duration::from_millis(100)); }
             }
             self.painter.free(&self.deltas);
             self.deltas.clear();
             // Shown only once it has something to show.
-            if !o.visible { o.visible = true; o.window.set_visible(true); if let Some(c) = &o.canvas { c.show(o.hwnd, whole); } o.window.focus_window(); }
+            if !o.visible && self.snap.is_none() { o.visible = true; o.window.set_visible(true); if let Some(c) = &o.canvas { c.show(o.hwnd, whole); } o.window.focus_window(); }
         }
         self.last = Instant::now();
         // A large window or a busy processor gets fewer pictures instead of more load.
@@ -118,6 +131,8 @@ impl<P: Pages> ApplicationHandler<Instant> for Runner<P> {
     fn user_event(&mut self, _: &ActiveEventLoop, at: Instant) { self.next = Some(self.next.map_or(at, |n| n.min(at))); }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
         let Some(o) = &mut self.open else { return };
+        // The real pointer is never over a hidden window.
+        if self.snap.is_some() && matches!(e, WindowEvent::CursorLeft { .. }) { return; }
         match &e {
             WindowEvent::RedrawRequested => {
                 // Windows may have lost a part of the picture, so the whole of it goes back first.

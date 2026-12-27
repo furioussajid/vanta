@@ -52,7 +52,7 @@ fn local(g: &Game, k: Kind, steam: &Path) -> Option<ColorImage> {
 
 // ---- web -------------------------------------------------------------------
 /// `Err` means the site could not be reached, so the search should be repeated later.
-fn download(url: &str) -> Result<Option<Vec<u8>>, ()> {
+pub fn download(url: &str) -> Result<Option<Vec<u8>>, ()> {
     if !url.starts_with("https://") { return Ok(None); }
     let mut r = agent(20).get(url).header("User-Agent", "Vanta/0.1 (game launcher)").call().map_err(|_| ())?;
     match r.status().as_u16() { 200 => {} 429 | 500.. => return Err(()), _ => return Ok(None) }
@@ -66,9 +66,13 @@ fn own_file(g: &Game, k: Kind) -> PathBuf { name_file(&g.id, &format!("{k:?}_own
 /// Names worth searching: what it is called, then what its folder is called.
 fn names(g: &Game) -> Vec<String> {
     let mut v = vec![g.name.clone()];
+    // Shops rarely list the edition or a year.
+    let c = crate::library::core_name(&g.name);
+    if !c.is_empty() && c != plain(&g.name) { v.push(c); }
     if g.store == "Manual" { let n = guess_name(&g.exe); if like(&n, &g.name) < 2 { v.push(n); } }
     v
 }
+pub fn json_text(url: &str) -> Result<String, ()> { download(url)?.and_then(|b| String::from_utf8(b).ok()).ok_or(()) }
 pub fn json(url: &str) -> Result<Value, ()> { Ok(download(url)?.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)) }
 
 pub use crate::library::plain;
@@ -82,7 +86,8 @@ fn like(a: &str, b: &str) -> u8 {
 
 /// What GOG Galaxy already knows about a game: picture links and its number on Steam.
 #[derive(Clone, Default)]
-pub struct Known { pub cover: String, pub wide: String, pub steam: String }
+pub struct Known { /// Its name in Galaxy, such as "generic_5".
+    pub key: String, pub cover: String, pub wide: String, pub steam: String }
 static KNOWN: Mutex<Option<HashMap<String, Known>>> = Mutex::new(None);
 pub fn know(all: HashMap<String, Known>) { *KNOWN.lock().unwrap() = Some(all); }
 pub fn known(g: &Game) -> Option<Known> { KNOWN.lock().unwrap().as_ref()?.get(&g.id).cloned() }
@@ -105,6 +110,9 @@ fn steam_search(q: &str) -> Result<Vec<(String, String)>, ()> {
 pub fn steam_id(g: &Game) -> Result<Option<String>, ()> {
     if let Some(id) = g.id.strip_prefix("Steam:") { return Ok(Some(id.into())); }
     if let Some(k) = known(g).filter(|k| !k.steam.is_empty()) { return Ok(Some(k.steam)); }
+    steam_by_name(g)
+}
+pub fn steam_by_name(g: &Game) -> Result<Option<String>, ()> {
     for name in names(g) {
         let best = steam_search(&plain(&name))?.into_iter().map(|(id, n)| (like(&n, &name), id)).filter(|x| x.0 > 0).fold(None, |a: Option<(u8, String)>, x| if a.as_ref().is_none_or(|a| x.0 > a.0) { Some(x) } else { a });
         if let Some(b) = best { return Ok(Some(b.1)); }

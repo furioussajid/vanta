@@ -1,6 +1,6 @@
 //! Draws the window's shapes on the processor. No graphics driver is involved, so nothing here can
 //! flicker with a game, and a game keeps the whole graphics card for itself.
-use egui::{Color32, ImageData, Rect, TextureId, TexturesDelta, TextureFilter, TextureWrapMode, epaint::{ClippedPrimitive, ClippedShape, Mesh, Primitive, Vertex}};
+use egui::{Color32, ImageData, Rect, Shape, TextureId, TexturesDelta, TextureFilter, TextureWrapMode, epaint::{ClippedPrimitive, ClippedShape, Mesh, Primitive, Vertex}};
 use std::collections::HashMap;
 
 struct Level { w: usize, h: usize, px: Vec<Color32> }
@@ -58,9 +58,9 @@ impl Area {
 pub struct Painter { tex: HashMap<TextureId, Tex> }
 
 impl Painter {
-    /// Returns true when pictures already on screen may look different now.
-    pub fn update(&mut self, d: &TexturesDelta) -> bool {
-        let mut redraw = false;
+    /// Returns the pictures already on screen that look different now.
+    pub fn update(&mut self, d: &TexturesDelta) -> Vec<TextureId> {
+        let mut redraw = vec![];
         for (id, parts) in &d.set { for p in parts {
             let ImageData::Color(img) = &p.image;
             match (p.pos, self.tex.get_mut(id)) {
@@ -70,7 +70,7 @@ impl Painter {
                     t.halve();
                 }
                 _ => {
-                    redraw |= self.tex.contains_key(id);
+                    if self.tex.contains_key(id) { redraw.push(*id); }
                     let o = p.options;
                     let mut t = Tex { levels: vec![Level { w: img.resolution()[0], h: img.resolution()[1], px: img.pixels().to_vec() }], smooth: o.magnification == TextureFilter::Linear, repeat: o.wrap_mode != TextureWrapMode::ClampToEdge, mips: o.mipmap_mode.is_some() };
                     t.halve();
@@ -88,8 +88,8 @@ impl Painter {
         let rows = &mut out[dirty.t as usize * w..dirty.b as usize * w];
         let high = (dirty.b - dirty.t) as usize;
         let area = high * (dirty.r - dirty.l) as usize;
-        // Small changes are quicker on one thread. Never more than half the processor.
-        let n = if area < 60_000 { 1 } else { (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 6) };
+        // Measured: waking many threads for a few milliseconds of work is slower than one thread and costs far more.
+        let n = if area < 500_000 { 1 } else if area < 2_500_000 { 2 } else { 3 };
         let each = high.div_ceil(n);
         std::thread::scope(|s| for (i, band) in rows.chunks_mut(each * w).enumerate() {
             let t = dirty.t + (i * each) as i32;
@@ -147,6 +147,8 @@ fn mesh(out: &mut [u32], w: usize, scale: f32, m: &Mesh, tex: &Tex, clip: Area, 
             lod = ((step.max(1.0).log2() + 0.1) as usize).min(tex.levels.len() - 1);
         }
         let level = &tex.levels[lod];
+        // Rounded corners are cut into thin triangles, so the slope is rarely exactly zero.
+        let upright = (vs.0 * level.h as f32 * (clip.r - clip.l) as f32).abs() < 0.1;
         let one = plain.then(|| tex.at(level, v[0].uv.x, v[0].uv.y));
         for y in y0..y1 {
             let cy = ((y as i64) << 8) + 128;
@@ -188,7 +190,7 @@ fn mesh(out: &mut [u32], w: usize, scale: f32, m: &Mesh, tex: &Tex, clip: Area, 
                     }
                 }
                 // An upright picture in its own colours, such as a cover.
-                _ if flat && col[0] == [255.0; 4] && tex.smooth && !tex.repeat && vs.0 == 0.0 => {
+                _ if flat && col[0] == [255.0; 4] && tex.smooth && !tex.repeat && upright => {
                     let (mx, my) = (level.w as i32 - 1, level.h as i32 - 1);
                     let v = ((tv * level.h as f32 - 0.5) * 256.0).round() as i32;
                     let pick = |y: i32| { let y = y.clamp(0, my) as usize * level.w; &level.px[y..y + level.w] };
@@ -244,15 +246,22 @@ static NOISE: std::sync::LazyLock<[[i32; 64]; 64]> = std::sync::LazyLock::new(||
     (((n.fract() - 0.5) * 0.95 + 0.5) * 65536.0) as i32
 })));
 
+/// Whether a shape is drawn with one of these pictures.
+fn shows(s: &Shape, pics: &[TextureId]) -> bool {
+    match s { Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| pics.contains(&b.fill_texture_id)), Shape::Mesh(m) => pics.contains(&m.texture_id), Shape::Vec(v) => v.iter().any(|s| shows(s, pics)), _ => false }
+}
+
 /// The part of the window that differs between two frames, or nothing.
-pub fn changed(old: &[ClippedShape], new: &[ClippedShape], scale: f32, w: i32, h: i32) -> Option<Area> {
+pub fn changed(old: &[ClippedShape], new: &[ClippedShape], pics: &[TextureId], scale: f32, w: i32, h: i32) -> Option<Area> {
+    let renewed: Vec<&ClippedShape> = if pics.is_empty() { vec![] } else { new.iter().filter(|s| shows(&s.shape, pics)).collect() };
     let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let (old, new) = (&old[head..], &new[head..]);
     let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
     let (old, new) = (&old[..old.len() - tail], &new[..new.len() - tail]);
     let mut r = Rect::NOTHING;
     let mut add = |s: &ClippedShape| { let b = (s.transform_after_tessellation * s.shape.visual_bounding_rect()).intersect(s.clip_rect); if b.is_positive() || b.width() >= 0.0 && b.height() >= 0.0 { r |= b; } };
-    if old.len() == new.len() { for (a, b) in old.iter().zip(new).filter(|(a, b)| a != b) { add(a); add(b); } } else { old.iter().chain(new).for_each(add); }
+    if old.len() == new.len() { for (a, b) in old.iter().zip(new).filter(|(a, b)| a != b) { add(a); add(b); } } else { old.iter().chain(new).for_each(&mut add); }
+    renewed.into_iter().for_each(&mut add);
     if r.min.x > r.max.x || r.min.y > r.max.y { return None; }
     // Room for soft edges.
     let a = Area { l: (r.min.x * scale).floor() as i32 - 2, t: (r.min.y * scale).floor() as i32 - 2, r: (r.max.x * scale).ceil() as i32 + 2, b: (r.max.y * scale).ceil() as i32 + 2 }.cut(Area { l: 0, t: 0, r: w, b: h });
@@ -262,7 +271,7 @@ pub fn changed(old: &[ClippedShape], new: &[ClippedShape], scale: f32, w: i32, h
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Pos2, Shape, pos2, vec2};
+    use egui::{Pos2, pos2, vec2};
     fn white() -> Painter { let mut p = Painter::default(); p.tex.insert(TextureId::default(), Tex { levels: vec![Level { w: 1, h: 1, px: vec![Color32::WHITE] }], smooth: true, repeat: false, mips: false }); p }
     fn draw(m: Mesh, w: usize, h: usize) -> Vec<u32> {
         let mut out = vec![0; w * h];
@@ -300,8 +309,8 @@ mod tests {
     #[test]
     fn only_the_changed_part_is_found() {
         let s = |x: f32| ClippedShape::new(Rect::EVERYTHING, Shape::rect_filled(Rect::from_min_size(pos2(x, 10.0), vec2(10.0, 10.0)), 0.0, Color32::RED));
-        assert_eq!(changed(&[s(0.0), s(50.0)], &[s(0.0), s(50.0)], 1.0, 200, 200), None);
-        let a = changed(&[s(0.0), s(50.0), s(90.0)], &[s(0.0), s(60.0), s(90.0)], 1.0, 200, 200).unwrap();
+        assert_eq!(changed(&[s(0.0), s(50.0)], &[s(0.0), s(50.0)], &[], 1.0, 200, 200), None);
+        let a = changed(&[s(0.0), s(50.0), s(90.0)], &[s(0.0), s(60.0), s(90.0)], &[], 1.0, 200, 200).unwrap();
         assert!(a.l <= 50 && a.l >= 45 && a.r >= 70 && a.r <= 75);
     }
 }
