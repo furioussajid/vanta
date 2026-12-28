@@ -56,6 +56,7 @@ pub fn local(core: Arc<Core>) -> std::io::Result<()> {
             (Method::Get, "/api/shot") => { let s = core.shot.lock().unwrap().clone().unwrap_or_default(); reply(r, 200, "image/jpeg", s); }
             (Method::Get, "/api/help") => { let c = core.config(); let g = core.live.read().unwrap().game.clone();
                 send(r, &json!({ "game": g, "accent": c.accent, "theme": c.theme, "key": !c.gemini_key.is_empty(), "shot": core.shot.lock().unwrap().is_some(), "hints": c.hints_only })); }
+            (Method::Get, "/api/tune-question") => reply(r, 200, "text/plain; charset=utf-8", core.tune_question().unwrap_or_default().into()),
             (Method::Get, "/api/phone") => { let c = core.config(); send(r, &json!({ "url": lan_ip().map(|ip| format!("http://{ip}:{}/#{}", c.phone_port, c.phone_token)) })); }
             (Method::Post, "/api/config") => match serde_json::from_value(body(&mut r)) { Ok(c) => { core.set_config(c); send(r, &json!({})); } Err(_) => reply(r, 400, "text/plain", b"bad config".to_vec()) },
             (Method::Post, "/api/cmd") => match serde_json::from_value::<Cmd>(body(&mut r)) { Ok(c) => { core.run(c); send(r, &json!({})); } Err(_) => reply(r, 400, "text/plain", b"bad command".to_vec()) },
@@ -113,7 +114,7 @@ mod tests {
     use super::*;
     #[test]
     fn phone_cannot_change_settings_or_delete() {
-        for c in [Cmd::DeleteClip { path: "x".into() }, Cmd::SetKey { key: "x".into() }, Cmd::Quit, Cmd::Setup, Cmd::NewPhoneCode, Cmd::DeleteReport { id: "1".into() }] { assert!(!phone_allows(&c), "{c:?}"); }
+        for c in [Cmd::DeleteClip { path: "x".into() }, Cmd::SetKey { key: "x".into() }, Cmd::Quit, Cmd::Setup, Cmd::NewPhoneCode, Cmd::DeleteReport { id: "1".into() }, Cmd::Tune { ai: false }, Cmd::TuneApply, Cmd::TuneUndo { id: "1".into() }, Cmd::TuneAnswer { text: "{}".into() }] { assert!(!phone_allows(&c), "{c:?}"); }
         assert!(phone_allows(&Cmd::SaveReplay));
     }
 }

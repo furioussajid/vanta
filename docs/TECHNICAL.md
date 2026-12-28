@@ -54,3 +54,16 @@ Versions are kept with git: one commit per change, and a tag (`v5`, `v6`) for ea
 Galaxy starts games that were added to it by hand with `GalaxyClient.exe /command=runGame /gameId=generic_<number>`. The number alone does not work.
 
 The window does not use OpenGL or any other graphics card drawing, because those windows flickered. `ui/raster.rs` draws the egui shapes on the processor and `ui/window.rs` copies only the changed part to the screen.
+
+`VANTA_FRONT` names a file with a process number and a frame time in milliseconds. Together with `VANTA_SNAP` and `VANTA_DATA` it stands in for a game in front, so tuning can be tested without one.
+
+## Tuning
+
+- `src/tune.rs` holds everything that can be tested without a game: reading and writing settings files, the list of allowed values per setting (a "ladder"), the choice of settings, records and undo.
+- `src/tuner.rs` runs the steps: measure, plan, wait for the game to close, write, start again, measure again. It also finds guides and reads AI answers.
+- A settings file is changed value by value and keeps its encoding and line ends. A setting whose present value is on no ladder is left alone. The original file is copied to `%APPDATA%\Vanta\tune` once, and `tune.json` keeps the old values for undo.
+- The cost of each setting is a starting estimate per kind of setting. The second measurement corrects it, and one more round is offered if the goal was missed.
+- An AI can only choose from the ladders. Any other value it names is dropped, or shown as advice for the game's menu.
+- Free Gemini keys may not search the web, so Vanta reads up to three guides from Steam and sends them along. Keys with billing search by themselves.
+- To add a game, write a function like `sekiro` and add its program name to `profile`. Only list values that the game itself writes.
+- The test `real_tune_files` reads the games on your PC without changing them: `cargo test real_tune -- --ignored --nocapture`. Set `VANTA_EXE` to add program files, separated by `;`.

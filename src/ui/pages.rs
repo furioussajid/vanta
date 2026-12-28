@@ -10,7 +10,7 @@ fn time(s: f32) -> String { let s = s as u32; if s >= 3600 { format!("{} h {} mi
 impl App {
     pub fn page(&mut self, ui: &mut Ui, t: &Skin, d: &Data) {
         match self.page {
-            Page::Play => {}, Page::Mode => self.mode(ui, t), Page::Library => self.library(ui, t, d), Page::Past => self.past(ui, t, d), Page::Live => self.live(ui, t, d), Page::Boost => self.boost(ui, t, d), Page::Overlay => self.overlay(ui, t, d),
+            Page::Play => {}, Page::Mode => self.mode(ui, t), Page::Library => self.library(ui, t, d), Page::Past => self.past(ui, t, d), Page::Live => self.live(ui, t, d), Page::Tune => self.tune_page(ui, t, d), Page::Boost => self.boost(ui, t, d), Page::Overlay => self.overlay(ui, t, d),
             Page::Benchmark => self.benchmark(ui, t, d), Page::Reports => self.reports(ui, t, d), Page::Network => self.network(ui, t, d), Page::Replays => self.replays(ui, t, d),
             Page::Phone => self.phone(ui, t, d), Page::Help => self.help(ui, t, d), Page::General => self.general(ui, t, d), Page::Account => self.account_page(ui, t), Page::SetLook => self.look_settings(ui, t),
             Page::SetMode => {
@@ -25,7 +25,7 @@ impl App {
     }
 
     /// Shown wherever a feature needs the one-time Windows permission.
-    fn permission(&mut self, ui: &mut Ui, t: &Skin, d: &Data) {
+    pub fn permission(&mut self, ui: &mut Ui, t: &Skin, d: &Data) {
         if d.ready { return; }
         t.section(ui, "One permission left", "Asked once by Windows.", |ui| {
             t.dim(ui, "Windows only shares CPU temperature, FPS and input delay with approved programs. Say yes once and Vanta installs a small helper for that. The same step lets your phone connect over Wi-Fi and lets gaming mode pause Windows services.");
@@ -969,8 +969,8 @@ impl App {
                     None => {}
                 }
             }
-            let all: Vec<String> = (0..4).map(|i| self.key_mut(i).clone()).collect();
-            for (i, n) in ["Overlay", "Save replay", "AI help", "Benchmark"].into_iter().enumerate() {
+            let all: Vec<String> = (0..5).map(|i| self.key_mut(i).clone()).collect();
+            for (i, n) in ["Overlay", "Save replay", "AI help", "Benchmark", "Tune the game"].into_iter().enumerate() {
                 ui.horizontal(|ui| {
                     cell(ui, 130.0, n);
                     let on = self.rec == Some(i);
@@ -981,12 +981,12 @@ impl App {
                     else if d.live.taken.contains(&all[i]) { ui.label(RichText::new("Another program uses these keys").color(WARM)); }
                 });
             }
-            if ui.button("Use the standard keys").clicked() { let c = Config::default(); (self.cfg.key_overlay, self.cfg.key_replay, self.cfg.key_help, self.cfg.key_bench) = (c.key_overlay, c.key_replay, c.key_help, c.key_bench); h = true; }
+            if ui.button("Use the standard keys").clicked() { let c = Config::default(); (self.cfg.key_overlay, self.cfg.key_replay, self.cfg.key_help, self.cfg.key_bench, self.cfg.key_tune) = (c.key_overlay, c.key_replay, c.key_help, c.key_bench, c.key_tune); h = true; }
             t.dim(ui, "Use Ctrl, Alt or Shift with a letter, a number or F1 to F12. If another program holds a standard key, Vanta moves to a free one by itself.");
         });
         self.changed(h);
     }
-    fn key_mut(&mut self, i: usize) -> &mut String { let c = &mut self.cfg; match i { 0 => &mut c.key_overlay, 1 => &mut c.key_replay, 2 => &mut c.key_help, _ => &mut c.key_bench } }
+    fn key_mut(&mut self, i: usize) -> &mut String { let c = &mut self.cfg; match i { 0 => &mut c.key_overlay, 1 => &mut c.key_replay, 2 => &mut c.key_help, 3 => &mut c.key_bench, _ => &mut c.key_tune } }
     fn more_settings(&mut self, ui: &mut Ui, t: &Skin) {
         let mut h = false;
         t.section(ui, "Phone remote", "Control this PC from your phone's browser.", |ui| {

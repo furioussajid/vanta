@@ -9,18 +9,45 @@ pub fn agent(secs: u64) -> ureq::Agent {
         .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(ureq::tls::RootCerts::PlatformVerifier).build()).build().into()
 }
 
-pub fn ask(cfg: &Config, game: Option<&str>, question: &str, shot: Option<&[u8]>) -> Result<String, String> {
+fn key(cfg: &Config) -> Result<String, String> {
     let key = win::decrypt(&cfg.gemini_key).filter(|k| !k.is_empty()).ok_or("Add your free Gemini key on the AI help page first. The ChatGPT and YouTube tabs work without one.")?;
     if !cfg.gemini_model.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)) { return Err("The Gemini model name is not valid.".into()); }
+    Ok(key)
+}
+fn address(model: &str) -> String { format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent") }
+
+pub fn ask(cfg: &Config, game: Option<&str>, question: &str, shot: Option<&[u8]>) -> Result<String, String> {
     let style = if cfg.hints_only { "Give only a gentle hint that does not spoil the solution or story." } else { "Give the solution directly, without story spoilers beyond this point." };
     let system = format!("You help someone who is playing a video game right now{}. {style} Use at most 6 short numbered steps in plain text without Markdown. If a screenshot is attached, use it to work out where they are. If you are not sure, say so.",
         game.map(|g| format!(" ({g})")).unwrap_or_default());
     let mut parts = vec![json!({ "text": question })];
     if let Some(s) = shot { parts.push(json!({ "inlineData": { "mimeType": "image/jpeg", "data": BASE64_STANDARD.encode(s) } })); }
     let body = json!({ "systemInstruction": { "parts": [{ "text": system }] }, "contents": [{ "role": "user", "parts": parts }] });
+    talk(cfg, &body, 22)
+}
+
+/// Asks for graphics settings. Returns the answer and the pages it came from.
+pub fn research(cfg: &Config, question: &str) -> Result<(String, Vec<(String, String)>), String> {
+    let mut body = json!({ "contents": [{ "role": "user", "parts": [{ "text": question }] }], "tools": [{ "google_search": {} }] });
+    // Google lets only keys with billing search the web. Others are turned away at once, and the guides Vanta read stand in.
+    if let Ok(mut r) = agent(45).post(address(&cfg.gemini_model)).header("x-goog-api-key", &key(cfg)?).send_json(&body) && r.status() == 200 {
+        let v: Value = r.body_mut().read_json().unwrap_or_default();
+        if let Ok(t) = parse(200, &v) {
+            let web = v["candidates"][0]["groundingMetadata"]["groundingChunks"].as_array().into_iter().flatten().filter_map(|c| Some((c["web"]["title"].as_str()?.to_string(), c["web"]["uri"].as_str().filter(|u| u.starts_with("https://"))?.to_string()))).take(5).collect();
+            return Ok((t, web));
+        }
+    }
+    body.as_object_mut().unwrap().remove("tools");
+    body["generationConfig"] = json!({ "responseMimeType": "application/json" });
+    // An overloaded model may not answer at all. The next one usually does within seconds.
+    talk(cfg, &body, 20).map(|t| (t, vec![]))
+}
+
+fn talk(cfg: &Config, body: &Value, secs: u64) -> Result<String, String> {
+    let key = key(cfg)?;
     let mut last = Err(BUSY.to_string());
     for (i, model) in std::iter::once(cfg.gemini_model.as_str()).chain(BACKUPS.iter().copied().filter(|m| *m != cfg.gemini_model)).enumerate() {
-        let sent = agent(22).post(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")).header("x-goog-api-key", &key).send_json(&body);
+        let sent = agent(secs).post(address(model)).header("x-goog-api-key", &key).send_json(body);
         let mut r = match sent { Ok(r) => r, Err(e) => { if i == 0 { last = Err(format!("Could not reach Gemini: {e}")); } continue; } };
         let status = r.status().as_u16();
         let v: Value = r.body_mut().read_json().unwrap_or_default();

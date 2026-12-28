@@ -49,6 +49,10 @@ pub enum ReopenAs { Minimized, AsBefore }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum AntiCheat { Auto, On, Off }
 
+/// What tuning a game goes for: looks at up to 60 FPS, the screen's speed up to 100, or its full speed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Aim { Looks, Balanced, Speed }
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct CloseApp {
     /// Executable name, for example `chrome.exe`.
@@ -145,6 +149,8 @@ pub struct Config {
     pub key_replay: String,
     pub key_help: String,
     pub key_bench: String,
+    pub key_tune: String,
+    pub tune_aim: Aim,
     pub phone: bool,
     pub phone_port: u16,
     pub phone_token: String,
@@ -178,7 +184,7 @@ impl Default for Config {
             overlay_auto: false, overlay_style: OverlayStyle::Full, overlay_engine: OverlayEngine::Auto, overlay_corner: Corner::TopLeft,
             overlay_opacity: 0.8, overlay_scale: 1.0, overlay_in_clips: false, cpu_alert: 90.0, gpu_alert: 84.0,
             replay: true, replay_secs: 30, replay_fps: 60, replay_quality: 24, replay_mic: true, clips_dir: videos.to_string_lossy().into(),
-            bench_secs: 60, key_overlay: "Alt+F9".into(), key_replay: "Alt+F10".into(), key_help: "Alt+F11".into(), key_bench: "Alt+F8".into(),
+            bench_secs: 60, key_overlay: "Alt+F9".into(), key_replay: "Alt+F10".into(), key_help: "Alt+F11".into(), key_bench: "Alt+F8".into(), key_tune: "Alt+F7".into(), tune_aim: Aim::Balanced,
             phone: false, phone_port: 47800, phone_token: String::new(),
             pinned: vec![
                 Pinned { name: "WhatsApp".into(), target: "whatsapp:".into() },

@@ -70,7 +70,16 @@ pub fn app_id(pid: u32) -> Option<String> {
 
 pub fn terminate(pid: u32) -> bool { open(pid, PROCESS_TERMINATE).is_some_and(|h| unsafe { TerminateProcess(h.0, 0) != 0 }) }
 
+/// Hidden test mode only: a file names the program that counts as being in front, and its frame time.
+pub fn rehearsal() -> Option<(u32, f32)> {
+    static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let f = FILE.get_or_init(|| std::env::var_os("VANTA_SNAP").and(std::env::var_os("VANTA_DATA")).and(std::env::var_os("VANTA_FRONT")).map(Into::into)).as_ref()?;
+    let t = std::fs::read_to_string(f).ok()?;
+    let (pid, ms) = t.trim().split_once(' ')?;
+    Some((pid.parse().ok()?, ms.parse().ok()?))
+}
 pub fn foreground_pid() -> u32 {
+    if let Some((pid, _)) = rehearsal() { return pid; }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
     pid
@@ -199,6 +208,33 @@ pub fn reg_string(machine: bool, path: &str, name: &str) -> Option<String> {
     let r = unsafe { RegGetValueW(root, wide(path).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as *mut c_void, &mut n) };
     (r == 0).then(|| from_wide(&buf))
 }
+/// A 64-bit number of the machine, stored as a number or as eight bytes.
+pub fn reg_qword(path: &str, name: &str) -> Option<u64> {
+    let (mut v, mut n) = (0u64, 8u32);
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, wide(path).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_QWORD | RRF_RT_REG_BINARY, null_mut(), &mut v as *mut _ as *mut c_void, &mut n) };
+    (r == 0 && n == 8).then_some(v)
+}
+
+/// How often the screen showing this program's window is redrawn, per second. 0 if unknown.
+pub fn screen_hz(pid: u32) -> f32 {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        let h = app_windows(&[pid].into()).first().map_or(null_mut(), |w| w.0 as HWND);
+        let mut m: MONITORINFOEXW = std::mem::zeroed();
+        m.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let mut d: DEVMODEW = std::mem::zeroed();
+        d.dmSize = size_of::<DEVMODEW>() as u16;
+        if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mut m as *mut _ as *mut MONITORINFO) == 0 || EnumDisplaySettingsW(m.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut d) == 0 { return 0.0; }
+        // 1 stands for "the screen's own speed".
+        if d.dmDisplayFrequency > 1 { d.dmDisplayFrequency as f32 } else { 0.0 }
+    }
+}
+/// Width and height of the main screen in real pixels.
+pub fn screen_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe { let mut d: DEVMODEW = std::mem::zeroed(); d.dmSize = size_of::<DEVMODEW>() as u16; (EnumDisplaySettingsW(null(), ENUM_CURRENT_SETTINGS, &mut d) != 0).then_some((d.dmPelsWidth, d.dmPelsHeight)) }
+}
+
 pub fn reg_subkeys(path: &str) -> Vec<String> {
     let mut out = vec![];
     unsafe {

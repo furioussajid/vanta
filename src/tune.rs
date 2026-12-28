@@ -1,0 +1,636 @@
+//! Picks graphics settings for a game from what was measured, and writes them to the game's own file.
+//! Every value that can be written comes from a list the game is known to accept.
+use crate::{config::{self, Aim}, library::Game, win};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, io, ops::Range, path::{Path, PathBuf}};
+
+// ---- the settings file ----------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Coding { Utf8, Utf8Bom, Utf16 { bom: bool }, Bytes }
+
+/// A settings file in memory. Only the values that are set change; everything else stays byte for byte.
+#[derive(Clone, Debug)]
+pub struct Doc { pub path: PathBuf, text: String, coding: Coding, xml: bool }
+
+impl Doc {
+    pub fn open(path: &Path) -> Option<Self> {
+        let b = fs::read(path).ok().filter(|b| !b.is_empty() && b.len() < 4_000_000)?;
+        let wide = |b: &[u8]| String::from_utf16(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).ok();
+        let (text, coding) = if b.starts_with(&[0xff, 0xfe]) { (wide(&b[2..])?, Coding::Utf16 { bom: true }) }
+            else if b.len() > 3 && b[1] == 0 && b[3] == 0 { (wide(&b)?, Coding::Utf16 { bom: false }) }
+            else if b.starts_with(&[0xef, 0xbb, 0xbf]) { (String::from_utf8(b[3..].to_vec()).ok()?, Coding::Utf8Bom) }
+            else { match String::from_utf8(b) { Ok(t) => (t, Coding::Utf8), Err(e) => (e.as_bytes().iter().map(|&c| c as char).collect(), Coding::Bytes) } };
+        Some(Self { path: path.into(), xml: text.trim_start().starts_with('<'), text, coding })
+    }
+    fn bytes(&self) -> Vec<u8> {
+        let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        match self.coding {
+            Coding::Utf8 => self.text.clone().into_bytes(),
+            Coding::Utf8Bom => [&[0xef, 0xbb, 0xbf], self.text.as_bytes()].concat(),
+            Coding::Utf16 { bom } => [if bom { vec![0xff, 0xfe] } else { vec![] }, wide(&self.text)].concat(),
+            Coding::Bytes => self.text.chars().map(|c| c as u8).collect(),
+        }
+    }
+    /// Replaces the file in one step, so a crash cannot leave half of it behind.
+    pub fn save(&self) -> io::Result<()> {
+        if fs::metadata(&self.path)?.permissions().readonly() { return Err(io::Error::other("the settings file is read-only")); }
+        let tmp = self.path.with_extension("vanta-tmp");
+        fs::write(&tmp, self.bytes())?;
+        fs::rename(&tmp, &self.path).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
+    }
+
+    fn find(&self, group: &str, key: &str) -> Option<Range<usize>> {
+        if self.xml { self.find_xml(group, key) } else { self.find_ini(group, key) }
+    }
+    fn find_ini(&self, group: &str, key: &str) -> Option<Range<usize>> {
+        let (mut at, mut inside) = (0, group.is_empty());
+        for line in self.text.split_inclusive('\n') {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') { inside = &t[1..t.len() - 1] == group; }
+            else if inside && let Some(eq) = line.find('=') && line[..eq].trim() == key {
+                let v = &line[eq + 1..];
+                let from = at + eq + 1 + (v.len() - v.trim_start().len()).min(v.trim_end_matches(['\r', '\n']).len());
+                return Some(from..from + v.trim().len());
+            }
+            at += line.len();
+        }
+        None
+    }
+    /// Finds `<key value="x" />` or `<key>x</key>` directly inside `<group>`.
+    fn find_xml(&self, group: &str, key: &str) -> Option<Range<usize>> {
+        let start = self.text.find(&format!("<{group}>"))? + group.len() + 2;
+        let end = start + self.text[start..].find(&format!("</{group}>"))?;
+        let area = &self.text[start..end];
+        let mut from = 0;
+        while let Some(i) = area[from..].find(&format!("<{key}")) {
+            let i = from + i + 1 + key.len();
+            from = i;
+            let rest = &area[i..];
+            if let Some(r) = rest.strip_prefix('>') { let n = r.find(&format!("</{key}>"))?; return Some(start + i + 1..start + i + 1 + n); }
+            if rest.starts_with(char::is_whitespace) {
+                let tag = &rest[..rest.find('>')?];
+                let a = tag.find("value=\"")? + 7;
+                return Some(start + i + a..start + i + a + tag[a..].find('"')?);
+            }
+        }
+        None
+    }
+    pub fn get(&self, group: &str, key: &str) -> Option<&str> { self.find(group, key).map(|r| &self.text[r]) }
+    pub fn set(&mut self, group: &str, key: &str, v: &str) -> bool {
+        // A value can never break out of its place.
+        if v.contains(['\n', '\r', '<', '>', '"', '&']) { return false; }
+        match self.find(group, key) { Some(r) => { self.text.replace_range(r, v); true } None => false }
+    }
+}
+
+// ---- what can be changed --------------------------------------------------
+/// Share of a frame's time one step costs, for the graphics card and the processor, and how much
+/// one step matters to the eye. These are starting estimates: the second measurement corrects them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind { Upscale, Rays, Light, Shadows, Reflections, Fog, Occlusion, Effects, Post, Textures, Distance, Plants, Water, People, Shading, Surface, Hair, Smoothing }
+impl Kind {
+    fn cost(self) -> (f32, f32, f32) {
+        match self {
+            Self::Upscale => (0.17, 0.0, 1.9), Self::Rays => (0.22, 0.08, 1.7), Self::Light => (0.10, 0.02, 1.6), Self::Shadows => (0.06, 0.03, 0.9),
+            Self::Reflections => (0.05, 0.0, 0.8), Self::Fog => (0.05, 0.0, 0.5), Self::Occlusion => (0.03, 0.0, 0.5), Self::Effects => (0.03, 0.01, 0.5),
+            Self::Post => (0.03, 0.0, 0.5), Self::Textures => (0.01, 0.0, 1.6), Self::Distance => (0.03, 0.07, 1.1), Self::Plants => (0.05, 0.03, 0.8),
+            Self::Water => (0.02, 0.0, 0.4), Self::People => (0.01, 0.08, 0.7), Self::Shading => (0.03, 0.0, 0.7), Self::Surface => (0.03, 0.0, 0.5),
+            Self::Hair => (0.12, 0.0, 0.6), Self::Smoothing => (0.03, 0.0, 0.9),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Step { pub label: String, pub set: Vec<(String, String, String)> }
+/// One setting with every value it may get, lowest first.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Ladder { pub id: String, pub name: String, pub kind: Kind, pub steps: Vec<Step>, pub at: usize, floor: usize }
+
+fn same(a: &str, b: &str) -> bool { a.eq_ignore_ascii_case(b) || matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if (x - y).abs() < 1e-4) }
+
+impl Ladder {
+    /// Works out where the setting stands now. A value of the user's own that is on no list is left alone.
+    fn new(doc: &Doc, id: &str, name: &str, kind: Kind, floor: usize, mut steps: Vec<Step>) -> Option<Self> {
+        for s in &mut steps { s.set.retain(|(g, k, _)| doc.get(g, k).is_some()); }
+        let at = steps.iter().rposition(|s| !s.set.is_empty() && s.set.iter().all(|(g, k, v)| doc.get(g, k).is_some_and(|x| same(x, v))))?;
+        (steps.len() > 1).then(|| Self { id: id.into(), name: name.into(), kind, floor: floor.min(at), steps, at })
+    }
+    #[cfg(test)]
+    pub fn sample(id: &str, name: &str, kind: Kind, steps: Vec<Step>, at: usize) -> Self { Self { id: id.into(), name: name.into(), kind, steps, at, floor: 0 } }
+}
+
+fn step(label: &str, set: &[(&str, &str, &str)]) -> Step { Step { label: label.into(), set: set.iter().map(|(g, k, v)| (g.to_string(), k.to_string(), v.to_string())).collect() } }
+
+/// A frame rate limit written in the file, and the values it may get. "0" means no limit.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Limiter { group: String, key: String, values: Vec<u32> }
+
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub title: &'static str, pub doc: Doc, pub ladders: Vec<Ladder>, limiter: Option<Limiter>,
+    /// The game never runs faster than this.
+    pub cap: Option<f32>,
+    /// Written along with any change, such as "the preset is custom".
+    also: Vec<(String, String, String)>,
+    /// Changing its file while it is closed is fine, even though its online part has anti-cheat.
+    pub safe: bool,
+    /// The game has DLSS or FSR in its menu, but the file does not say it in a known way.
+    pub menu_upscaler: bool,
+}
+
+const LEVELS: [&str; 4] = ["Low", "Medium", "High", "Ultra"];
+
+fn red_dead(doc: Doc) -> Profile {
+    use Kind::*;
+    let mut l = vec![];
+    for (g, k, name, kind, floor) in [("graphics", "textureQuality", "Textures", Textures, 1), ("graphics", "lightingQuality", "Lighting", Light, 1), ("graphics", "ambientLightingQuality", "Ambient lighting", Occlusion, 1),
+        ("graphics", "shadowQuality", "Shadows", Shadows, 0), ("graphics", "farShadowQuality", "Far shadows", Shadows, 1), ("graphics", "reflectionQuality", "Reflections", Reflections, 0), ("graphics", "mirrorQuality", "Mirrors", Water, 1),
+        ("graphics", "ssao", "Ambient occlusion", Occlusion, 1), ("graphics", "volumetricsQuality", "Fog and light beams", Fog, 0), ("graphics", "particleQuality", "Particles", Effects, 1), ("graphics", "tessellation", "Surface detail", Surface, 1),
+        ("graphics", "waterQuality", "Water", Fog, 1), ("advancedGraphics", "volumetricsRaymarchQuality", "Fog detail", Fog, 1), ("advancedGraphics", "volumetricsLightingQuality", "Fog lighting", Fog, 1),
+        ("advancedGraphics", "waterReflectionQuality", "Water reflections", Reflections, 1), ("advancedGraphics", "waterRefractionQuality", "Water refraction", Water, 1), ("advancedGraphics", "treeQuality", "Trees", Plants, 1), ("advancedGraphics", "shadowGrassShadows", "Grass shadows", Shadows, 0)] {
+        l.extend(Ladder::new(&doc, k, name, kind, floor, LEVELS.iter().map(|v| step(v, &[(g, k, &format!("kSettingLevel_{v}"))])).collect()));
+    }
+    l.extend(switch_off(&doc, "reflectionMSAA", "Reflection smoothing", Post, &[("advancedGraphics", "reflectionMSAA", "0")]));
+    Profile { title: "Red Dead Redemption 2", ladders: l, limiter: None, cap: None, also: vec![], safe: true, menu_upscaler: doc.get("graphics", "dlssQuality").is_some(), doc }
+}
+
+/// A setting that may be turned off, and back to what it was, but is never turned on.
+fn switch_off(doc: &Doc, id: &str, name: &str, kind: Kind, off: &[(&str, &str, &str)]) -> Option<Ladder> {
+    let now: Vec<_> = off.iter().filter_map(|(g, k, v)| Some((*g, *k, *v, doc.get(g, k)?))).collect();
+    let is_off = |v: &str| same(v, "0") || same(v, "false");
+    if now.first().is_none_or(|n| is_off(n.3)) { return None; }
+    let on: Vec<_> = now.iter().map(|n| (n.0, n.1, n.3)).collect();
+    Ladder::new(doc, id, name, kind, 0, vec![step("Off", off), step("On", &on)])
+}
+
+fn gta(doc: Doc) -> Profile {
+    use Kind::*;
+    let new = doc.get("graphics", "RTReflection_Enabled").is_some();
+    let mut l = vec![];
+    // The highest value of each is what the game's own top choice writes. 0 is the lowest everywhere.
+    for (k, name, kind, top, floor, twin) in [("TextureQuality", "Textures", Textures, 2, 1, ""), ("ShadowQuality", "Shadows", Shadows, 3, 1, ""), ("ReflectionQuality", "Reflections", Reflections, 3, 0, "ReflectionQuality"), ("GrassQuality", "Grass", Plants, 3, 0, ""),
+        ("ShaderQuality", "Shaders", Shading, 2, 0, ""), ("ParticleQuality", "Particles", Effects, if new { 3 } else { 2 }, 0, ""), ("WaterQuality", "Water", Water, if new { 3 } else { 2 }, 0, ""), ("PostFX", "Post effects", Post, 3, 0, "PostFXQuality")] {
+        let names: &[&str] = if top == 3 { &["Normal", "High", "Very high", "Ultra"] } else { &["Normal", "High", "Very high"] };
+        l.extend(Ladder::new(&doc, k, name, kind, floor, names.iter().enumerate().map(|(i, n)| {
+            let v = i.to_string();
+            let mut set = vec![("graphics", k, v.as_str())];
+            if !twin.is_empty() { set.push(("Presets", twin, v.as_str())); }
+            step(n, &set)
+        }).collect()));
+    }
+    for (id, name, kind, off) in [("RTGI", "Ray traced global light", Light, &[("graphics", "RTIndirectDiffuse_Enabled", "false"), ("graphics", "RTIndirectDiffuse_SecondBounce_Enabled", "false"), ("Presets", "RTGIQuality", "0")][..]), ("RTReflection", "Ray traced reflections", Rays, &[("graphics", "RTReflection_Enabled", "false"), ("Presets", "RTReflectionQuality", "0")]),
+        ("RTShadows", "Ray traced shadows", Rays, &[("graphics", "RTShadows_Enabled", "false"), ("Presets", "RTShadowQuality", "0")]), ("RTAO", "Ray traced ambient occlusion", Rays, &[("graphics", "RTAmbientOcclusion_Enabled", "false"), ("Presets", "RTAOQuality", "0")]),
+        ("MSAA", "MSAA", Rays, &[("graphics", "MSAA", "0")]), ("ReflectionMSAA", "Reflection MSAA", Post, &[("graphics", "ReflectionMSAA", "0")])] {
+        l.extend(switch_off(&doc, id, name, kind, off));
+    }
+    Profile { title: "Grand Theft Auto V", ladders: l, limiter: None, cap: None, also: vec![], safe: true, menu_upscaler: new, doc }
+}
+
+fn sekiro(doc: Doc) -> Profile {
+    use Kind::*;
+    let mut l = vec![];
+    for (k, name, kind, floor, top) in [("TextureQuality", "Textures", Textures, 1, 4), ("SSAO", "Ambient occlusion", Occlusion, 1, 4), ("DepthOfField", "Depth of field", Post, 1, 4), ("ShadowQuality", "Shadows", Shadows, 0, 4), ("LightingQuality", "Lighting", Light, 1, 4),
+        ("EffectsQuality", "Effects", Effects, 1, 4), ("ReflectionQuality", "Reflections", Reflections, 0, 4), ("VolumetricEffectQuality", "Fog and light beams", Fog, 0, 4), ("WaterSurfaceQuality", "Water", Water, 0, 3), ("ShadeQuality", "Shaders", Shading, 1, 3), ("LodQuality", "Distance detail", Distance, 1, 3)] {
+        l.extend(Ladder::new(&doc, k, name, kind, floor, [("Low", "LOW"), ("Medium", "MEDIUM"), ("High", "HIGH"), ("Max", "MAX")][..top].iter().map(|(n, v)| step(n, &[("config", k, v)])).collect()));
+    }
+    let also = [("QualitySetting", "CUSTOM"), ("Auto-detectBestRenderingSettings", "OFF")].map(|(k, v)| ("config".to_string(), k.to_string(), v.to_string())).into();
+    Profile { title: "Sekiro", ladders: l, limiter: None, cap: Some(60.0), also, safe: true, menu_upscaler: false, doc }
+}
+
+/// The Witcher 3 comes with a list of its own menu choices and what each one writes.
+fn witcher(doc: Doc, exe: &Path, dlss: bool) -> Option<Profile> {
+    use Kind::*;
+    let bin = exe.ancestors().find(|p| p.join(r"config\r4game\user_config_matrix\pc").is_dir())?;
+    let new = exe.to_string_lossy().to_lowercase().contains("x64_dx12");
+    let dir = bin.join(r"config\r4game\user_config_matrix\pc");
+    let menu = [if new { "graphics.xml" } else { "graphicsdx11.xml" }, "graphics.xml", "rendering.xml"].iter().find_map(|f| Doc::open(&dir.join(f)))?.text;
+    let mut l = vec![];
+    for (id, name, kind, floor) in [("Virtual_TexturesOptionVar", "Textures", Textures, 2), ("Virtual_ShadowsOptionVar", "Shadows", Shadows, 1), ("Virtual_FoliageVisibility", "Foliage distance", Plants, 1), ("Virtual_GrassOptionVar", "Grass", Plants, 1), ("Virtual_WaterOptionVar", "Water", Water, 0),
+        ("Virtual_TerrainOptionVar", "Terrain", Surface, 1), ("Virtual_LevelOfDetailOptionVar", "Detail distance", Distance, 1), ("Virtual_CommunitySpawnLimit", "Background characters", People, 1), ("SSAOEnabled", "Ambient occlusion", Occlusion, 1), ("Virtual_SSREnabled", "Screen reflections", Reflections, 0)] {
+        l.extend(Ladder::new(&doc, id, name, kind, floor, menu_steps(&menu, id)));
+    }
+    for (id, name, kind, g, k, v) in [("RT", "Ray tracing", Light, "Rendering/RT", "EnableRT", "false"), ("RTReflections", "Ray traced reflections", Rays, "Rendering/RT", "EnableRtRadiance", "false"), ("RTShadows", "Ray traced shadows", Rays, "Rendering/RT", "Shadows", "false"),
+        ("RTAO", "Ray traced ambient occlusion", Rays, "Rendering/RT", "RTAOEnabled", "false"), ("HairWorks", "HairWorks", Hair, "Rendering", "HairWorksLevel", "0")] {
+        if !new && g == "Rendering/RT" { continue; }
+        l.extend(switch_off(&doc, id, name, kind, &[(g, k, v)]));
+    }
+    // The upscaler in use, or the one this card can use, from fastest to sharpest.
+    if new {
+        let mode = doc.get("PostProcess", "AAMode").unwrap_or_default().to_string();
+        let (tag, m, key, q): (_, _, _, &[(&str, &str)]) = match mode.as_str() {
+            "7" => ("XeSS", "7", "XESSQuality", &[("performance", "4"), ("balanced", "3"), ("quality", "2"), ("ultra quality", "1")]),
+            "6" => ("DLSS", "6", "DLSSQuality", &[("performance", "3"), ("balanced", "2"), ("quality", "1")]),
+            "5" => ("FSR", "5", "FSR2Quality", &[("performance", "3"), ("balanced", "2"), ("quality", "1")]),
+            _ if dlss => ("DLSS", "6", "DLSSQuality", &[("performance", "3"), ("balanced", "2"), ("quality", "1")]),
+            _ => ("FSR", "5", "FSR2Quality", &[("performance", "3"), ("balanced", "2"), ("quality", "1")]),
+        };
+        let mut s: Vec<Step> = q.iter().map(|(n, v)| step(&format!("{tag} {n}"), &[("PostProcess", "AAMode", m), ("PostProcess", key, v)])).collect();
+        if mode != m { s.push(step("Off", &[("PostProcess", "AAMode", &mode)])); }
+        if doc.get("PostProcess", key).is_some() { l.extend(Ladder::new(&doc, "Upscaling", "Upscaling", Upscale, 0, s)); }
+    }
+    let limiter = doc.get("Engine", "LimitFPS").map(|_| Limiter { group: "Engine".into(), key: "LimitFPS".into(), values: if new { vec![60, 75, 90, 120, 144, 0] } else { vec![60, 0] } });
+    Some(Profile { title: "The Witcher 3", ladders: l, limiter, cap: None, also: vec![], safe: true, menu_upscaler: false, doc })
+}
+
+/// Choices of one menu entry, lowest first, as the game lists them.
+fn menu_steps(xml: &str, id: &str) -> Vec<Step> {
+    let attr = |s: &str, k: &str| -> Option<String> { let a = s.find(&format!("{k}=\""))? + k.len() + 2; Some(s[a..a + s[a..].find('"')?].to_string()) };
+    // The entry itself starts with <Var. Presets above it only mention its name.
+    let Some(from) = xml.match_indices("<Var ").map(|m| m.0).find(|&i| xml[i..].split('>').next().and_then(|t| attr(t, " id")).is_some_and(|x| x == id)) else { return vec![] };
+    let area = &xml[from..from + xml[from..].find("</Var>").unwrap_or(0)];
+    area.split("<Option ").skip(1).map(|o| {
+        let label = match attr(o, "displayName").unwrap_or_default().as_str() { "uber" => "Ultra".into(), "panel_mainmenu_option_value_off" => "Off".into(), n => { let mut c = n.chars(); c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str()) } };
+        Step { label, set: o.split("<Entry ").skip(1).filter_map(|e| { let e = e.split('>').next()?; Some((attr(e, "overrideGroup")?, attr(e, "varId")?, attr(e, "value")?)) }).collect() }
+    }).collect()
+}
+
+/// Unreal Engine games keep the same groups of settings, each from 0 to 3.
+fn unreal(doc: Doc) -> Option<Profile> {
+    use Kind::*;
+    let g = "ScalabilityGroups";
+    // Some studios add their own ending to the names.
+    let key = |k: &str| doc.text.lines().filter_map(|l| l.split_once('=')).map(|x| x.0.trim()).find(|x| *x == k || x.strip_prefix(k).is_some_and(|r| r.starts_with('_'))).map(String::from);
+    let mut l = vec![];
+    for (k, name, kind, floor) in [("sg.TextureQuality", "Textures", Textures, 1), ("sg.GlobalIlluminationQuality", "Global light", Light, 1), ("sg.ShadowQuality", "Shadows", Shadows, 1), ("sg.ReflectionQuality", "Reflections", Reflections, 1), ("sg.EffectsQuality", "Effects", Effects, 1),
+        ("sg.PostProcessQuality", "Post effects", Post, 1), ("sg.AntiAliasingQuality", "Anti-aliasing", Smoothing, 1), ("sg.FoliageQuality", "Plants", Plants, 1), ("sg.ShadingQuality", "Shaders", Shading, 1), ("sg.ViewDistanceQuality", "View distance", Distance, 1)] {
+        let Some(k) = key(k) else { continue };
+        // Level 4 is made for films. It is offered only where it is already in use, as a way down.
+        let film = doc.get(g, &k) == Some("4");
+        l.extend(Ladder::new(&doc, &k, name, kind, floor, ["Low", "Medium", "High", "Epic", "Cinematic"].iter().take(if film { 5 } else { 4 }).enumerate().map(|(i, n)| step(n, &[(g, &k, &i.to_string())])).collect()));
+    }
+    if l.is_empty() { return None; }
+    // 0 means the game decides, and other odd numbers belong to its own menu.
+    if let Some(k) = key("sg.ResolutionQuality") && let Some(now) = doc.get(g, &k).and_then(|v| v.parse::<f32>().ok()).filter(|v| (50.0..=100.0).contains(v)) {
+        let mut v = vec![50.0, 58.0, 67.0, 77.0, 100.0];
+        if !v.contains(&now) { v.push(now); v.sort_by(f32::total_cmp); }
+        l.extend(Ladder::new(&doc, &k, "Render resolution", Upscale, 0, v.iter().map(|v| step(&format!("{v:.0}%"), &[(g, &k, &v.to_string())])).collect()));
+    }
+    let section = doc.text.lines().scan(String::new(), |s, l| { let t = l.trim(); if t.starts_with('[') && t.ends_with(']') { *s = t[1..t.len() - 1].into(); } Some((s.clone(), t.starts_with("FrameRateLimit="))) }).find(|x| x.1).map(|x| x.0);
+    let limiter = section.map(|s| Limiter { group: s, key: "FrameRateLimit".into(), values: vec![0] });
+    Some(Profile { title: "Unreal Engine", ladders: l, limiter, cap: None, also: vec![], safe: false, menu_upscaler: true, doc })
+}
+
+/// The Documents folder, wherever the user or OneDrive moved it.
+fn documents() -> PathBuf {
+    win::reg_string(false, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Personal").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Documents"))
+}
+fn env(k: &str) -> PathBuf { PathBuf::from(std::env::var_os(k).unwrap_or_default()) }
+
+/// The settings of the game that runs from `exe`, if its file is one of the known kinds.
+pub fn profile(exe: &str, dlss: bool) -> Option<Profile> {
+    let p = Path::new(exe);
+    let name = p.file_name()?.to_string_lossy().to_lowercase();
+    let docs = documents();
+    let rock = docs.join("Rockstar Games");
+    match name.as_str() {
+        "rdr2.exe" => Doc::open(&rock.join(r"Red Dead Redemption 2\Settings\system.xml")).map(red_dead),
+        "gta5_enhanced.exe" => Doc::open(&rock.join(r"GTAV Enhanced\settings.xml")).map(gta),
+        "gta5.exe" => Doc::open(&rock.join(r"GTA V\settings.xml")).map(gta),
+        "sekiro.exe" => Doc::open(&env("APPDATA").join(r"Sekiro\GraphicsConfig.xml")).map(sekiro),
+        "witcher3.exe" => {
+            let f = if exe.to_lowercase().contains("x64_dx12") { "dx12user.settings" } else { "user.settings" };
+            witcher(Doc::open(&docs.join("The Witcher 3").join(f))?, p, dlss)
+        }
+        _ => {
+            // <Project>\Binaries\Win64\Game.exe keeps its settings under the project's name.
+            let bin = p.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Binaries")))?;
+            let project = bin.parent()?.file_name()?.to_owned();
+            let saved = env("LOCALAPPDATA").join(project).join(r"Saved\Config");
+            // The newest one is the one in use: engine updates changed the folder's name.
+            let file = fs::read_dir(saved).ok()?.flatten().map(|e| e.path().join("GameUserSettings.ini")).filter(|f| f.is_file()).max_by_key(|f| fs::metadata(f).and_then(|m| m.modified()).ok())?;
+            unreal(Doc::open(&file)?)
+        }
+    }.filter(|p| !p.ladders.is_empty())
+}
+
+/// Protection found in the game's own folder, for games that are on no list.
+pub fn protected(g: &Game) -> bool {
+    fn look(d: &Path, deep: u32) -> bool {
+        fs::read_dir(d).into_iter().flatten().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            ["easyanticheat", "battleye", "eaanticheat", "start_protected_game", "nprotect", "gameguard", "equ8", "vanguard"].iter().any(|k| n.starts_with(k))
+                || deep > 0 && e.file_type().is_ok_and(|t| t.is_dir()) && !["content", "paks", "data", "movies"].contains(&n.as_str()) && look(&e.path(), deep - 1)
+        })
+    }
+    let d = Path::new(&g.dir);
+    let d = if d.is_file() { d.parent().unwrap_or(d) } else { d };
+    g.anti_cheat || look(d, 3)
+}
+
+// ---- choosing -------------------------------------------------------------
+/// What a minute of play looked like.
+#[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shot { pub fps: f32, pub low1: f32, pub cpu: f32, pub core: f32, pub gpu: Option<f32>, pub vram: Option<f32>, pub vram_total: Option<f32> }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Need { /// Frames must get this much cheaper for the graphics card. Below 1 there is room to spare.
+    Card(f32), /// The processor is what is slow.
+    Processor(f32), /// Fast enough, and nothing says how much more it could do.
+    Fine }
+
+/// The FPS worth aiming for on this screen.
+pub fn target(aim: Aim, screen: f32, cap: Option<f32>) -> f32 {
+    let s = if screen >= 30.0 { screen } else { 60.0 };
+    let t = match aim { Aim::Looks => s.min(60.0), Aim::Balanced => s.min(100.0), Aim::Speed => s.min(240.0) };
+    cap.map_or(t, |c| t.min(c))
+}
+
+/// A little more than the target, so heavier scenes still hold it.
+const MARGIN: f32 = 1.08;
+pub fn need(s: &Shot, target: f32) -> Need {
+    let slow = target / s.fps.max(1.0);
+    match s.gpu {
+        Some(g) if g < 90.0 && slow > 1.05 && (s.cpu >= 85.0 || s.core >= 92.0) => Need::Processor(slow),
+        // Held by a limit: the unused part of the card says how fast it could go.
+        Some(g) => Need::Card(target * MARGIN / (s.fps.max(1.0) * (95.0 / g.clamp(20.0, 95.0)))),
+        None if slow > 1.03 => Need::Card(slow * MARGIN),
+        None => Need::Fine,
+    }
+}
+
+/// New place on each ladder, and the FPS factor the changes should bring. `scale` corrects the
+/// estimates with what the first round really did.
+pub fn choose(l: &[Ladder], s: &Shot, target: f32, scale: f32) -> (Vec<usize>, f32) {
+    let mut at: Vec<usize> = l.iter().map(|x| x.at).collect();
+    let full = s.vram.zip(s.vram_total).map(|(u, t)| u / t.max(0.1));
+    let mut time = 1.0f32;
+    // Estimates are least sure on the way up, so each round goes only so far.
+    let most = |k: Kind| if k == Kind::Light { 1 } else { 2 };
+    let of = |k: Kind, cpu: bool| { let c = k.cost(); ((if cpu { c.1 } else { c.0 }) * scale).min(0.6) };
+    // Overfull video memory makes every game stutter, whatever else is set.
+    if full.is_some_and(|f| f > 0.95) && let Some(i) = l.iter().position(|x| x.kind == Kind::Textures && x.at > x.floor) { at[i] -= 1; }
+    let mut lower = |goal: f32, cpu: bool| while time > goal {
+        let next = (0..l.len()).filter(|&i| at[i] > l[i].floor && l[i].kind != Kind::Textures && of(l[i].kind, cpu) >= 0.015)
+            // The further something is already lowered, the more the next step hurts.
+            .min_by(|&a, &b| { let hurt = |i: usize| l[i].kind.cost().2 * (1.0 + 0.7 * (l[i].steps.len() - 1 - at[i]) as f32) / of(l[i].kind, cpu); hurt(a).total_cmp(&hurt(b)) });
+        let Some(i) = next else { break };
+        at[i] -= 1;
+        time *= 1.0 - of(l[i].kind, cpu);
+    };
+    match need(s, target) {
+        Need::Card(n) if n > 1.03 => lower(1.0 / n, false),
+        Need::Processor(n) => lower(1.0 / (n * MARGIN), true),
+        Need::Card(n) if n < 0.95 => {
+            let room = 1.0 / n;
+            loop {
+                let can = |i: usize| {
+                    let x = &l[i];
+                    if at[i] + 1 >= x.steps.len() || at[i] < x.at || at[i] >= x.at + most(x.kind) { return false; }
+                    if x.kind == Kind::Textures { return full.is_some_and(|f| f < 0.7) && s.vram_total.is_some_and(|t| t >= 7.5); }
+                    // Not when the processor is already close to its own limit.
+                    if x.kind.cost().1 >= 0.03 && (s.cpu > 75.0 || s.core > 90.0) { return false; }
+                    time / (1.0 - of(x.kind, false)) <= room
+                };
+                let Some(i) = (0..l.len()).filter(|&i| can(i)).max_by(|&a, &b| { let gain = |i: usize| l[i].kind.cost().2 / (1.0 + 0.5 * at[i] as f32) / of(l[i].kind, false).max(0.02); gain(a).total_cmp(&gain(b)) }) else { break };
+                at[i] += 1;
+                time /= 1.0 - of(l[i].kind, false);
+            }
+        }
+        _ => {}
+    }
+    (at, 1.0 / time)
+}
+
+/// The FPS factor that moving the settings to these places should bring.
+pub fn effect(l: &[Ladder], at: &[usize], scale: f32) -> f32 {
+    l.iter().zip(at).map(|(l, &a)| { let c = 1.0 - (l.kind.cost().0 * scale).min(0.6); c.powi(a as i32 - l.at as i32) }).product()
+}
+
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Edit { pub group: String, pub key: String, pub old: String, pub new: String }
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Change { pub name: String, pub from: String, pub to: String, pub why: String, pub edits: Vec<Edit> }
+/// Something to set in the game's own menu.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tip { pub name: String, pub value: String, pub why: String }
+
+fn why(k: Kind, up: bool) -> &'static str {
+    if up { return if k == Kind::Textures { "Your video memory has room for it" } else { "There is speed to spare" }; }
+    match k {
+        Kind::Upscale => "Large gain, small loss of sharpness", Kind::Rays | Kind::Light => "Very heavy for its effect", Kind::Shadows => "Heavy, hard to notice while playing", Kind::Reflections => "Heavy, seen only in some places",
+        Kind::Fog => "Heavy, hard to tell apart", Kind::Hair => "Very heavy, small effect", Kind::People => "Work for the processor", Kind::Distance => "Work for the processor and the graphics card", Kind::Textures => "Video memory is full",
+        _ => "Some gain, hard to notice",
+    }
+}
+
+impl Profile {
+    /// The edits that bring the file to the chosen places.
+    pub fn changes(&self, at: &[usize], reasons: &BTreeMap<String, String>) -> Vec<Change> {
+        self.ladders.iter().zip(at).filter(|(l, a)| l.at != **a).map(|(l, &a)| {
+            let to = &l.steps[a];
+            Change { name: l.name.clone(), from: l.steps[l.at].label.clone(), to: to.label.clone(), why: reasons.get(&l.id).cloned().unwrap_or_else(|| why(l.kind, a > l.at).into()), edits: self.edits(&to.set) }
+        }).collect()
+    }
+    fn edits(&self, set: &[(String, String, String)]) -> Vec<Edit> {
+        set.iter().filter_map(|(g, k, v)| { let old = self.doc.get(g, k)?; (!same(old, v)).then(|| Edit { group: g.clone(), key: k.clone(), old: old.into(), new: v.clone() }) }).collect()
+    }
+    /// Raises a frame rate limit that is below the target. A game's own limit of 0 is no limit.
+    pub fn unlimit(&self, target: f32) -> Option<Change> {
+        let l = self.limiter.as_ref()?;
+        let old = self.doc.get(&l.group, &l.key)?;
+        let now = old.parse::<f32>().ok()?;
+        if now <= 0.0 || now >= target - 1.0 { return None; }
+        let v = l.values.iter().find(|&&v| v as f32 >= target - 1.0).copied().unwrap_or(0);
+        // Written the way the file writes it: "0" or "0.000000".
+        let text = match old.split_once('.') { Some((_, d)) => format!("{v}.{}", "0".repeat(d.len())), None => v.to_string() };
+        Some(Change { name: "Frame rate limit".into(), from: format!("{now:.0}"), to: if v == 0 { "None".into() } else { v.to_string() }, why: "It held the game below your screen's speed".into(), edits: vec![Edit { group: l.group.clone(), key: l.key.clone(), old: old.into(), new: text }] })
+    }
+    pub fn extra(&self) -> Vec<Edit> { self.edits(&self.also) }
+}
+
+// ---- writing and undoing --------------------------------------------------
+/// What was changed for a game, so it can be put back.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Record { pub when: i64, pub game: String, pub file: String, pub ai: bool, pub target: f32, pub before: Shot, pub after: Option<Shot>, pub changes: Vec<Change>, pub extra: Vec<Edit> }
+
+const FILE: &str = "tune.json";
+pub fn records() -> BTreeMap<String, Record> { config::load(FILE).unwrap_or_default() }
+pub fn keep(id: &str, r: Option<Record>) -> Result<(), String> {
+    let mut all = records();
+    match r { Some(r) => { all.insert(id.into(), r); } None => { all.remove(id); } }
+    config::save(FILE, &all).map_err(|e| e.to_string())
+}
+
+/// Copies the file aside, then writes. The copy from before the first change is never replaced.
+pub fn write(id: &str, file: &Path, edits: &[Edit]) -> Result<(), String> {
+    let mut d = Doc::open(file).ok_or("The game's settings file could not be read.")?;
+    let name: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let safe = config::data_dir().join("tune").join(name);
+    fs::create_dir_all(&safe).map_err(|e| e.to_string())?;
+    let copy = safe.join(file.file_name().unwrap_or_default());
+    if !copy.exists() { fs::copy(file, &copy).map_err(|e| format!("No backup could be made, so nothing was changed: {e}"))?; }
+    for e in edits { if !d.set(&e.group, &e.key, &e.new) { return Err(format!("{} is no longer in the settings file. Nothing was changed.", e.key)); } }
+    d.save().map_err(|e| format!("The settings file could not be written: {e}"))
+}
+
+/// Edits that are no longer in the file, because the game put its own values back.
+pub fn reverted(file: &Path, edits: &[Edit]) -> usize { Doc::open(file).map_or(0, |d| edits.iter().filter(|e| d.get(&e.group, &e.key).is_none_or(|v| !same(v, &e.new))).count()) }
+
+/// Puts the old values back. What the user has changed since then stays.
+pub fn undo(id: &str) -> Result<usize, String> {
+    let r = records().remove(id).ok_or("There is nothing to undo for this game.")?;
+    let path = Path::new(&r.file);
+    let d = Doc::open(path).ok_or("The game's settings file could not be read.")?;
+    let back: Vec<Edit> = r.changes.iter().flat_map(|c| &c.edits).chain(&r.extra).filter(|e| d.get(&e.group, &e.key).is_some_and(|v| same(v, &e.new))).map(|e| Edit { new: e.old.clone(), old: e.new.clone(), ..e.clone() }).collect();
+    write(id, path, &back)?;
+    // The next first change starts from here.
+    let _ = keep(id, None);
+    Ok(back.len())
+}
+
+/// Joins a second round with the first, so undo goes back to the very start.
+pub fn join(old: Vec<Change>, new: Vec<Change>) -> Vec<Change> {
+    let mut all = old;
+    for mut c in new {
+        if let Some(o) = all.iter_mut().find(|o| o.name == c.name) {
+            for e in &mut c.edits { if let Some(x) = o.edits.iter().find(|x| x.group == e.group && x.key == e.key) { e.old = x.old.clone(); } }
+            for x in &o.edits { if !c.edits.iter().any(|e| e.group == x.group && e.key == x.key) { c.edits.push(x.clone()); } }
+            c.from = o.from.clone();
+            *o = c;
+        } else { all.push(c); }
+    }
+    all.retain(|c| c.from != c.to);
+    all
+}
+
+/// Advice for a game whose settings Vanta does not change itself.
+pub fn guide(s: &Shot, target: f32, dlss: bool) -> Vec<Tip> {
+    let tip = |n: &str, v: &str, w: &str| Tip { name: n.into(), value: v.into(), why: w.into() };
+    let up = if dlss { "DLSS" } else { "FSR or XeSS" };
+    match need(s, target) {
+        Need::Card(n) if n > 1.03 => {
+            let mut t = vec![tip("Ray tracing", "Off", "Very heavy for its effect"), tip(up, if n > 1.45 { "Balanced" } else { "Quality" }, "Large gain, small loss of sharpness"), tip("Shadows", if n > 1.3 { "Medium" } else { "High" }, "Heavy, hard to notice while playing"),
+                tip("Volumetric fog or clouds", "Medium", "Heavy, hard to tell apart"), tip("Reflections", "Medium", "Heavy, seen only in some places")];
+            if n > 1.2 { t.push(tip("Global illumination", "Medium", "Heavy in newer games")); t.push(tip("Ambient occlusion", "Medium", "Some gain")); }
+            if n > 1.9 { t.push(tip("Overall preset", "Low", "The gap is large")); }
+            t
+        }
+        Need::Processor(_) => vec![tip("Crowds, traffic or population", "Low or medium", "Work for the processor"), tip("View or draw distance", "Medium", "Work for the processor"), tip("Physics and simulation", "Medium", "Work for the processor"), tip("Shadows", "Medium", "Also work for the processor"), tip("Ray tracing", "Off", "Also heavy for the processor")],
+        Need::Card(n) if n < 0.9 => vec![tip(up, if n < 0.75 { "Off, or DLAA" } else { "Quality" }, "There is speed to spare for a sharper picture"), tip("Textures", "Highest that fits your video memory", "Costs almost no speed"), tip("Shadows", "One step higher", "There is speed to spare"), tip("Reflections and lighting", "One step higher", "There is speed to spare")],
+        _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn doc(name: &str, bytes: &[u8]) -> Doc {
+        // Tests run side by side, so each gets a folder of its own.
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let d = std::env::temp_dir().join(format!("vanta-tune-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join(name), bytes).unwrap();
+        Doc::open(&d.join(name)).unwrap()
+    }
+    const RDR: &str = "<?xml version=\"1.0\"?>\r\n<rage>\r\n  <graphics>\r\n    <shadowQuality>kSettingLevel_Ultra</shadowQuality>\r\n    <volumetricsQuality>kSettingLevel_Custom</volumetricsQuality>\r\n    <reflectionQuality>kSettingLevel_High</reflectionQuality>\r\n    <dlssQuality value=\"2\" />\r\n  </graphics>\r\n  <advancedGraphics>\r\n    <reflectionMSAA value=\"3\" />\r\n  </advancedGraphics>\r\n</rage>";
+
+    #[test]
+    fn edits_change_only_their_value() {
+        let mut d = doc("a.xml", RDR.as_bytes());
+        assert!(d.set("graphics", "shadowQuality", "kSettingLevel_High") && d.set("advancedGraphics", "reflectionMSAA", "0"));
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&d.path).unwrap(), RDR.replace("<shadowQuality>kSettingLevel_Ultra", "<shadowQuality>kSettingLevel_High").replace("MSAA value=\"3\"", "MSAA value=\"0\""));
+        assert!(!d.set("graphics", "missing", "1") && !d.set("graphics", "shadowQuality", "x</a>") && !d.set("graphics", "reflectionMSAA", "1"));
+        let mut i = doc("b.ini", b"[A]\r\nX=1\r\nXY=5\r\n[B]\r\nX = 2\r\nE=\r\n");
+        assert_eq!((i.get("A", "X"), i.get("B", "X"), i.get("B", "XY"), i.get("B", "E")), (Some("1"), Some("2"), None, Some("")));
+        assert!(i.set("B", "X", "33") && i.set("B", "E", "k"));
+        assert_eq!(i.text, "[A]\r\nX=1\r\nXY=5\r\n[B]\r\nX = 33\r\nE=k\r\n");
+    }
+    #[test]
+    fn keeps_the_coding_of_the_file() {
+        let wide = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let t = "<?xml?><config><A>MAX</A></config>";
+        for b in [wide(t), [vec![0xff, 0xfe], wide(t)].concat(), t.as_bytes().to_vec(), [&[0xef, 0xbb, 0xbf], t.as_bytes()].concat(), b"[S]\nN=caf\xe9\nA=MAX\n".to_vec()] {
+            let mut d = doc("c.xml", &b);
+            let g = if d.xml { "config" } else { "S" };
+            assert_eq!(d.bytes(), b);
+            assert!(d.set(g, "A", "LOW") && d.set(g, "A", "MAX"));
+            assert_eq!(d.bytes(), b);
+        }
+    }
+    #[test]
+    fn custom_values_are_left_alone() {
+        let p = red_dead(doc("d.xml", RDR.as_bytes()));
+        assert_eq!(p.ladders.iter().map(|l| (l.name.as_str(), l.at)).collect::<Vec<_>>(), [("Shadows", 3), ("Reflections", 2), ("Reflection smoothing", 1)]);
+    }
+    fn unreal_doc(v: &str) -> Profile { unreal(doc("GameUserSettings.ini", format!("[ScalabilityGroups]\nsg.ResolutionQuality=100\nsg.ViewDistanceQuality={v}\nsg.ShadowQuality={v}\nsg.GlobalIlluminationQuality={v}\nsg.ReflectionQuality={v}\nsg.PostProcessQuality={v}\nsg.TextureQuality={v}\nsg.EffectsQuality={v}\nsg.FoliageQuality={v}\n\n[/Script/Engine.GameUserSettings]\nFrameRateLimit=30.000000\n").as_bytes())).unwrap() }
+    fn shot(fps: f32, gpu: Option<f32>) -> Shot { Shot { fps, low1: fps * 0.8, cpu: 40.0, core: 70.0, gpu, vram: Some(5.0), vram_total: Some(12.0) } }
+
+    #[test]
+    fn slow_games_get_lighter_and_fast_ones_prettier() {
+        let p = unreal_doc("3");
+        let (at, gain) = choose(&p.ladders, &shot(45.0, Some(98.0)), 74.0, 1.0);
+        assert!(gain * 45.0 >= 74.0, "{gain}");
+        let named = |n: &str| p.ladders.iter().position(|l| l.name == n).unwrap();
+        // Textures cost no speed, so they stay.
+        assert_eq!(at[named("Textures")], 3);
+        assert!(at.iter().zip(&p.ladders).all(|(a, l)| *a >= l.floor && *a <= l.at));
+        let q = unreal_doc("1");
+        let (up, gain) = choose(&q.ladders, &shot(74.0, Some(40.0)), 74.0, 1.0);
+        assert!(up.iter().zip(&q.ladders).all(|(a, l)| *a >= l.at) && up.iter().sum::<usize>() > q.ladders.iter().map(|l| l.at).sum());
+        // The room is used, not overdrawn.
+        assert!(74.0 * 95.0 / 40.0 * gain >= 74.0, "{gain}");
+        // Without a reading of the card there is no telling, so nothing goes up.
+        assert_eq!(choose(&q.ladders, &shot(74.0, None), 74.0, 1.0).0, q.ladders.iter().map(|l| l.at).collect::<Vec<_>>());
+    }
+    #[test]
+    fn a_slow_processor_is_helped_where_it_works() {
+        let p = unreal_doc("3");
+        let s = Shot { cpu: 90.0, core: 99.0, ..shot(50.0, Some(60.0)) };
+        assert!(matches!(need(&s, 74.0), Need::Processor(_)));
+        let at = choose(&p.ladders, &s, 74.0, 1.0).0;
+        let of = |n: &str| at[p.ladders.iter().position(|l| l.name == n).unwrap()];
+        assert!(of("View distance") < 3 && of("Reflections") == 3 && of("Render resolution") == 4);
+    }
+    #[test]
+    fn full_video_memory_lowers_textures() {
+        let p = unreal_doc("3");
+        let s = Shot { vram: Some(7.9), vram_total: Some(8.0), ..shot(74.0, Some(90.0)) };
+        assert_eq!(choose(&p.ladders, &s, 74.0, 1.0).0[p.ladders.iter().position(|l| l.name == "Textures").unwrap()], 2);
+    }
+    #[test]
+    fn limits_and_targets() {
+        let p = unreal_doc("2");
+        let c = p.unlimit(74.0).unwrap();
+        assert_eq!((c.to.as_str(), c.edits[0].new.as_str()), ("None", "0.000000"));
+        assert!(p.unlimit(30.0).is_none());
+        assert_eq!((target(Aim::Balanced, 74.0, None), target(Aim::Balanced, 165.0, None), target(Aim::Speed, 165.0, None), target(Aim::Looks, 165.0, None), target(Aim::Speed, 165.0, Some(60.0)), target(Aim::Balanced, 0.0, None)), (74.0, 100.0, 165.0, 60.0, 60.0, 60.0));
+    }
+    #[test]
+    fn two_rounds_undo_to_the_start() {
+        let e = |old: &str, new: &str| Edit { group: "g".into(), key: "k".into(), old: old.into(), new: new.into() };
+        let c = |from: &str, to: &str| Change { name: "N".into(), from: from.into(), to: to.into(), why: String::new(), edits: vec![e(from, to)] };
+        let j = join(vec![c("3", "2")], vec![c("2", "1")]);
+        assert_eq!((j.len(), j[0].from.as_str(), j[0].to.as_str(), j[0].edits[0].old.as_str()), (1, "3", "1", "3"));
+        assert!(join(vec![c("3", "2")], vec![c("2", "3")]).is_empty());
+    }
+    /// Reads the games on this PC, changes nothing: cargo test real_tune -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_tune_files() {
+        let mut exes: Vec<String> = ["RDR2.exe", "GTA5_Enhanced.exe", "GTA5.exe", "sekiro.exe"].map(String::from).into();
+        exes.extend(std::env::var("VANTA_EXE").into_iter().flat_map(|v| v.split(';').map(String::from).collect::<Vec<_>>()));
+        for e in fs::read_dir(env("LOCALAPPDATA")).unwrap().flatten().filter(|e| e.path().join(r"Saved\Config").is_dir()) { exes.push(format!(r"X:\{}\Binaries\Win64\x.exe", e.file_name().to_string_lossy())); }
+        for exe in exes {
+            let Some(p) = profile(&exe, true) else { println!("-- {exe}: not known"); continue };
+            let before = fs::read(&p.doc.path).unwrap();
+            assert_eq!(p.doc.bytes(), before, "{exe} would not be kept as it is");
+            println!("== {} {exe}\n   now: {}", p.title, p.ladders.iter().map(|l| format!("{} {}", l.name, l.steps[l.at].label)).collect::<Vec<_>>().join(", "));
+            for (n, s) in [("slow", shot(48.0, Some(98.0))), ("fast", shot(74.0, Some(45.0)))] {
+                let t = target(Aim::Balanced, 74.0, p.cap);
+                let (at, gain) = choose(&p.ladders, &s, t, 1.0);
+                let ch = p.changes(&at, &BTreeMap::new());
+                println!("   {n}: x{gain:.2} {}", ch.iter().map(|c| format!("{} {}>{}", c.name, c.from, c.to)).collect::<Vec<_>>().join(", "));
+                // On a copy: write, read back, undo.
+                let mut d = p.doc.clone();
+                for c in &ch { for e in &c.edits { assert!(d.set(&e.group, &e.key, &e.new) && d.get(&e.group, &e.key) == Some(&e.new)); } }
+                for c in &ch { for e in &c.edits { assert!(d.set(&e.group, &e.key, &e.old)); } }
+                assert_eq!(d.bytes(), before);
+            }
+        }
+    }
+}

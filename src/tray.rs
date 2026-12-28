@@ -64,13 +64,13 @@ unsafe fn menu(h: HWND, core: &Arc<Core>) {
 
 /// Registers the hotkeys if they changed since `last`. A default key that another program
 /// holds moves to a free one. A key the user chose stays, and Settings shows the clash.
-fn hotkeys(core: &Core, last: &mut Option<[String; 4]>) {
+fn hotkeys(core: &Core, last: &mut Option<[String; 5]>) {
     let mut c = core.config();
-    let keys = |c: &Config| [c.key_overlay.clone(), c.key_replay.clone(), c.key_help.clone(), c.key_bench.clone()];
+    let keys = |c: &Config| [c.key_overlay.clone(), c.key_replay.clone(), c.key_help.clone(), c.key_bench.clone(), c.key_tune.clone()];
     let mut now = keys(&c);
     if last.as_ref() == Some(&now) { return; }
     let set = |i: usize, k: &str| win::parse_hotkey(k).is_none_or(|(m, v)| unsafe { RegisterHotKey(null_mut(), i as i32 + 1, m, v) != 0 });
-    for i in 0..4 { unsafe { UnregisterHotKey(null_mut(), i + 1) }; }
+    for i in 0..5 { unsafe { UnregisterHotKey(null_mut(), i + 1) }; }
     let mut taken = vec![];
     let mut moved = false;
     for (i, d) in keys(&Config::default()).iter().enumerate() {
@@ -80,7 +80,7 @@ fn hotkeys(core: &Core, last: &mut Option<[String; 4]>) {
     }
     core.live.write().unwrap().taken = taken;
     *last = Some(now.clone());
-    if moved { [c.key_overlay, c.key_replay, c.key_help, c.key_bench] = now; core.set_config(c); }
+    if moved { [c.key_overlay, c.key_replay, c.key_help, c.key_bench, c.key_tune] = now; core.set_config(c); }
 }
 
 /// The data folder is part of the name so that a test copy can run beside the real one.
@@ -143,7 +143,7 @@ pub fn run(background: bool) {
                     let (c, l) = (core.cfg.read().unwrap().clone(), core.live.read().unwrap().clone());
                     o.update(&c, &l, v, note);
                 },
-                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, _ => Cmd::Bench }),
+                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, 4 => Cmd::Bench, _ => Cmd::Tune { ai: false } }),
                 MSG_CONFIG if m.hwnd.is_null() => { hotkeys(&core, &mut keys); sync_phone(&core, &mut phone); }
                 MSG_QUIT if m.hwnd.is_null() => break,
                 x => { if x == restarted { Shell_NotifyIconW(NIM_ADD, &n); } TranslateMessage(&m); DispatchMessageW(&m); }
@@ -154,7 +154,7 @@ pub fn run(background: bool) {
         let _ = std::fs::remove_file(crate::config::data_dir().join("runtime.json"));
         // Reopened apps are still being put away. Let go of what a new Vanta needs, then finish that.
         if let Some((_, s)) = phone.take() { s.unblock(); s.unblock(); }
-        for i in 1..=4 { UnregisterHotKey(null_mut(), i); }
+        for i in 1..=5 { UnregisterHotKey(null_mut(), i); }
         CloseHandle(only);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while crate::gaming::settling() && std::time::Instant::now() < end { std::thread::sleep(std::time::Duration::from_millis(200)); }

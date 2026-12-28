@@ -1,8 +1,9 @@
 //! Hardware readings. A value that cannot be read is `None`, never a guess.
-use crate::win::Shared;
+use crate::win::{self, Shared};
 use libloading::Library;
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void};
+use windows_sys::Win32::System::Performance::*;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -71,10 +72,66 @@ impl Nvml {
 
 fn gb(b: u64) -> f32 { b as f32 / 1_073_741_824.0 }
 
-pub struct Sensors { prev: Vec<CoreTimes>, nvml: Option<Nvml>, tried: bool }
+/// The main graphics card's name and its video memory in GB, as the driver wrote them down. Empty and 0 if unknown.
+pub fn card() -> (String, f32) {
+    static CARD: std::sync::OnceLock<(String, f32)> = std::sync::OnceLock::new();
+    CARD.get_or_init(|| {
+        const KEY: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+        // The one with the most memory of its own is the one games use.
+        win::reg_subkeys(KEY).into_iter().filter_map(|s| { let k = format!(r"{KEY}\{s}"); Some((win::reg_string(true, &k, "DriverDesc")?, win::reg_qword(&k, "HardwareInformation.qwMemorySize").map_or(0.0, gb))) })
+            .max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_default()
+    }).clone()
+}
+pub fn processor() -> String { win::reg_string(true, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString").unwrap_or_default().trim().into() }
+
+/// Windows' own counters, the same ones Task Manager shows. For AMD and Intel cards, which NVML does not cover.
+struct Counters { query: PDH_HQUERY, load: PDH_HCOUNTER, memory: PDH_HCOUNTER }
+unsafe impl Send for Counters {}
+impl Counters {
+    fn new() -> Option<Self> {
+        unsafe {
+            let mut c = Self { query: std::ptr::null_mut(), load: std::ptr::null_mut(), memory: std::ptr::null_mut() };
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut c.query) != 0 { return None; }
+            if PdhAddEnglishCounterW(c.query, win::wide(r"\GPU Engine(*)\Utilization Percentage").as_ptr(), 0, &mut c.load) != 0 { return None; }
+            PdhAddEnglishCounterW(c.query, win::wide(r"\GPU Adapter Memory(*)\Dedicated Usage").as_ptr(), 0, &mut c.memory);
+            // The first reading only sets the start.
+            PdhCollectQueryData(c.query);
+            Some(c)
+        }
+    }
+    fn values(&self, c: PDH_HCOUNTER) -> Vec<(String, f64)> {
+        if c.is_null() { return vec![]; }
+        unsafe {
+            let (mut size, mut n) = (0u32, 0u32);
+            PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut n, std::ptr::null_mut());
+            // Room for a few programs that start in between.
+            size += 8192;
+            let mut b = vec![0u64; size as usize / 8 + 1];
+            let p = b.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut n, p) != 0 { return vec![]; }
+            (0..n as usize).map(|i| { let x = &*p.add(i); let len = (0..).take_while(|&k| *x.szName.add(k) != 0).count(); (String::from_utf16_lossy(std::slice::from_raw_parts(x.szName, len)), x.FmtValue.Anonymous.doubleValue) }).collect()
+        }
+    }
+    fn read(&self, hw: &mut Hw) {
+        if unsafe { PdhCollectQueryData(self.query) } != 0 { return; }
+        let v = self.values(self.load);
+        if v.is_empty() { return; }
+        hw.gpu = Some(busiest(&v));
+        let used = self.values(self.memory).into_iter().map(|x| x.1).fold(0.0, f64::max);
+        if used > 0.0 { hw.vram_used.get_or_insert(gb(used as u64)); }
+    }
+}
+/// Names look like "pid_12_luid_0x0_0xA_phys_0_eng_3_engtype_3D". Each program has its own share of an engine.
+fn busiest(v: &[(String, f64)]) -> f32 {
+    let mut engines = std::collections::HashMap::<&str, f64>::new();
+    for (n, x) in v { if let Some(i) = n.find("luid_") { *engines.entry(&n[i..]).or_default() += x; } }
+    engines.into_values().fold(0.0, f64::max).clamp(0.0, 100.0) as f32
+}
+
+pub struct Sensors { prev: Vec<CoreTimes>, nvml: Option<Nvml>, tried: bool, counters: Option<Counters>, counted: bool }
 
 impl Sensors {
-    pub fn new() -> Self { Self { prev: core_times(), nvml: None, tried: false } }
+    pub fn new() -> Self { Self { prev: core_times(), nvml: None, tried: false, counters: None, counted: false } }
 
     pub fn read(&mut self) -> Hw {
         // Opened on first use: it takes 16 MB and the driver never gives that back.
@@ -98,6 +155,12 @@ impl Sensors {
         }
         if let Some(n) = &self.nvml { n.read(&mut hw); }
         afterburner(&mut hw);
+        if hw.gpu.is_none() {
+            if !self.counted { self.counted = true; self.counters = Counters::new(); }
+            if let Some(c) = &self.counters { c.read(&mut hw); }
+        }
+        if hw.gpu_name.is_empty() { hw.gpu_name = card().0; }
+        if hw.vram_total.is_none() && card().1 >= 1.0 { hw.vram_total = Some(card().1); }
         hw
     }
 }
@@ -127,6 +190,30 @@ fn afterburner(hw: &mut Hw) {
             0x20 => { hw.gpu_clock.get_or_insert(v); }
             0x31 => { hw.vram_used.get_or_insert(v / 1024.0); }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn engine_shares_add_up_per_engine() {
+        let v = |n: &str, x| (n.to_string(), x);
+        assert_eq!(busiest(&[v("pid_1_luid_0x0_0xA_phys_0_eng_0_engtype_3D", 40.0), v("pid_2_luid_0x0_0xA_phys_0_eng_0_engtype_3D", 25.0), v("pid_2_luid_0x0_0xA_phys_0_eng_1_engtype_Copy", 50.0), v("_Total", 99.0)]), 65.0);
+    }
+    /// Compares Windows' counters with NVIDIA's: cargo test real_counters -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_counters_agree() {
+        println!("{:?} | {} | {:?} | {} Hz", card(), processor(), win::screen_size(), win::screen_hz(0));
+        let (c, n) = (Counters::new().unwrap(), Nvml::new());
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let (mut a, mut b) = (Hw::default(), Hw::default());
+            c.read(&mut a);
+            if let Some(n) = &n { n.read(&mut b); }
+            println!("Windows {:?} % {:?} GB, NVIDIA {:?} % {:?} GB", a.gpu, a.vram_used, b.gpu, b.vram_used);
         }
     }
 }

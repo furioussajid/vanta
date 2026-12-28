@@ -168,8 +168,8 @@ pub fn field(ui: &mut Ui, edit: TextEdit) -> Response {
 }
 
 /// Left-aligned label in a fixed-width column.
-pub fn cell(ui: &mut Ui, w: f32, text: impl Into<WidgetText>) {
-    ui.allocate_ui_with_layout(vec2(w, 26.0), Layout::left_to_right(Align::Center), |ui| { ui.set_min_width(w); ui.add(Label::new(text).truncate()); });
+pub fn cell(ui: &mut Ui, w: f32, text: impl Into<WidgetText>) -> Response {
+    ui.allocate_ui_with_layout(vec2(w, 26.0), Layout::left_to_right(Align::Center), |ui| { ui.set_min_width(w); ui.add(Label::new(text).truncate()) }).inner
 }
 
 /// One raised tile in a row of equal tiles.

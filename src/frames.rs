@@ -59,6 +59,7 @@ impl FrameSource {
 
     /// New frame times since the last call for this process.
     pub fn poll(&mut self, link: &Link, pid: u32) -> Batch {
+        if let Some((_, ms)) = crate::win::rehearsal() { return Batch { frames: if ms > 0.0 { vec![ms; (250.0 / ms) as usize] } else { vec![] }, latency: vec![] }; }
         if self.pid != pid { self.pid = pid; self.rtss_pos = None; }
         link.watch(pid);
         let (own, rtss) = (link.frames(pid), self.poll_rtss(pid));

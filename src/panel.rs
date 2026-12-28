@@ -9,12 +9,12 @@ const ATTACH: &str = include_str!("../web/attach.js");
 
 fn is_chatgpt(url: &str) -> bool { url.starts_with("https://chatgpt.com/") || url == "https://chatgpt.com" }
 
-pub fn run() {
+pub fn run(tune: bool) {
     let title = "Vanta Help";
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         // Pressing the hotkey again closes an open panel.
-        if let Some(h) = win::own_window(title) { PostMessageW(h, WM_CLOSE, 0, 0); return; }
+        if let Some(h) = win::own_window(title) { PostMessageW(h, WM_CLOSE, 0, 0); if !tune { return; } for _ in 0..30 { if win::own_window(title).is_none() { break; } std::thread::sleep(std::time::Duration::from_millis(100)); } }
     }
     let Some(rt) = config::load::<serde_json::Value>("runtime.json") else { return };
     let home = format!("http://127.0.0.1:{}/panel", rt["port"]);
@@ -22,6 +22,7 @@ pub fn run() {
 
     let shot_url = format!("http://127.0.0.1:{}/api/shot", rt["port"]);
     let token = rt["token"].as_str().unwrap_or_default().to_string();
+    let question = tune.then(|| crate::assistant::agent(5).get(format!("http://127.0.0.1:{}/api/tune-question", rt["port"])).header("X-Vanta", &token).call().ok()?.body_mut().read_to_string().ok()).flatten().filter(|q| !q.is_empty());
     let shot = move || -> Option<Vec<u8>> { let b = crate::assistant::agent(5).get(&shot_url).header("X-Vanta", &token).call().ok()?.body_mut().read_to_vec().ok()?; (!b.is_empty()).then_some(b) };
 
     let mut el = EventLoopBuilder::<String>::with_user_event().build();
@@ -49,6 +50,7 @@ pub fn run() {
         .build_as_child(&window);
     let Ok(main) = main else { return };
     let mut web: Option<wry::WebView> = None;
+    if let Some(q) = question { let _ = el.create_proxy().send_event(format!("chatgpt {q}")); }
     let mut showing = false;
     el.run_return(|e, _, flow| {
         *flow = ControlFlow::Wait;

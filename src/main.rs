@@ -1,13 +1,15 @@
 // No console window; the app lives in the tray.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod analysis; mod assistant; mod cloud; mod config; mod core; mod epic; mod frames; mod gaming; mod helper; mod history; mod install; mod library; mod network; mod overlay; mod panel; mod replay; mod sensors; mod server; mod setup; mod sound; mod state; mod tray; mod ui; mod win;
+mod analysis; mod assistant; mod cloud; mod config; mod core; mod epic; mod frames; mod gaming; mod helper; mod history; mod install; mod library; mod network; mod overlay; mod panel; mod replay; mod sensors; mod server; mod setup; mod sound; mod state; mod tray; mod tune; mod tuner; mod ui; mod win;
 
 /// One program, three roles. The core stays small in the background, while the
 /// window and the help panel are separate processes that free everything on close.
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--ui") => ui::run(),
-        Some("--help-panel") => panel::run(),
+        Some("--help-panel") => panel::run(false),
+        // The same panel, opened with the question about graphics settings already in ChatGPT.
+        Some("--tune-panel") => panel::run(true),
         Some("--helper") => helper::run(),
         // Both need administrator rights and are started by the app itself.
         Some("--setup") => { let a: Vec<String> = std::env::args().collect(); if let (Some(u), Some(p)) = (a.get(2), a.get(3).and_then(|p| p.parse().ok())) { helper::setup(u, p); } }

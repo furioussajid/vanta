@@ -20,6 +20,9 @@ pub struct Report {
     pub stutters: u32,
     pub latency: Option<f32>,
     pub cpu: f32,
+    /// Average load of the busiest core.
+    #[serde(default)]
+    pub core: f32,
     pub gpu: Option<f32>,
     pub cpu_temp_max: Option<f32>,
     pub gpu_temp_max: Option<f32>,
@@ -113,6 +116,7 @@ impl Session {
         r.stutters = self.frames.stutters;
         r.latency = self.latency.get();
         r.cpu = self.cpu.get().unwrap_or(0.0);
+        r.core = self.core.get().unwrap_or(0.0);
         r.gpu = self.gpu.get();
         r.ping = self.ping.get();
         let hot = self.throttled * 10 > self.ticks.max(1);

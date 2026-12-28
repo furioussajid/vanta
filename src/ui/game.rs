@@ -115,6 +115,7 @@ impl App {
         ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(x, r.bottom() - 60.0), vec2(r.width() - 52.0, 36.0)))).scope(|ui| ui.horizontal(|ui| {
             if here {
                 if d.live.game.as_ref() == Some(&g.name) { ui.label(RichText::new("Playing now").font(bold(18.0)).color(t.accent)); } else if t.primary(ui, "  Play  ").clicked() { self.play_game(&g.id); }
+                self.tune_button(ui, d, g);
                 if ui.button("Options").on_hover_text("How it starts, its name, picture and play time").clicked() { self.options = Some(g.id.clone()); }
             } else {
                 if t.primary(ui, "Add its program file").on_hover_text("If it is installed on this PC, choose its program to play it from here").clicked() { self.choose_file(ui.ctx(), PickFor::Past); }
