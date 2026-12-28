@@ -1,6 +1,6 @@
 // No console window; the app lives in the tray.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod analysis; mod assistant; mod cloud; mod config; mod core; mod epic; mod frames; mod gaming; mod helper; mod history; mod install; mod library; mod network; mod overlay; mod panel; mod replay; mod sensors; mod server; mod setup; mod sound; mod state; mod tray; mod tune; mod tuner; mod ui; mod win;
+mod analysis; mod assistant; mod cloud; mod config; mod core; mod epic; mod frames; mod gaming; mod helper; mod history; mod install; mod library; mod menu; mod network; mod overlay; mod panel; mod replay; mod sensors; mod server; mod setup; mod sound; mod state; mod tray; mod tune; mod tuner; mod ui; mod win;
 
 /// One program, three roles. The core stays small in the background, while the
 /// window and the help panel are separate processes that free everything on close.

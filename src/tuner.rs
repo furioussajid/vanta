@@ -1,5 +1,5 @@
 //! Tuning a game from start to end: measure, plan, close and change, start again, measure again.
-use crate::{assistant, config::AntiCheat, core::{Cmd, Core, encode, spawn_self}, history, library::{self, Game, same_game}, sensors, state::Live, tune::{self, Change, Edit, Ladder, Need, Profile, Record, Shot, Tip}, win};
+use crate::{assistant, config::AntiCheat, core::{Cmd, Core, encode, spawn_self}, history, menu::{self, Goal, Outcome}, library::{self, Game, same_game}, sensors, state::Live, tune::{self, Change, Edit, Ladder, Need, Profile, Record, Shot, Tip}, win};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, sync::{Arc, atomic::Ordering::Relaxed}, thread, time::{Duration, Instant}};
@@ -7,13 +7,14 @@ use std::{collections::BTreeMap, path::Path, sync::{Arc, atomic::Ordering::Relax
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
 pub enum Stage { #[default] Idle, /// Measuring the game as it is.
     Measure, Think, /// Changes are listed and wait for a yes.
-    Plan, Closing, Starting, /// Waiting for the user to be back in the same scene.
+    Plan, /// Vanta works the game's own menu.
+    Setting, Closing, Starting, /// Waiting for the user to be back in the same scene.
     Again, Check, Done, Failed }
 impl Stage {
     pub fn measuring(self) -> bool { matches!(self, Self::Measure | Self::Check) }
     /// The game is closed on purpose and comes back.
     pub fn restarting(self) -> bool { matches!(self, Self::Closing | Self::Starting) }
-    pub fn busy(self) -> bool { self.measuring() || self.restarting() || self == Self::Think }
+    pub fn busy(self) -> bool { self.measuring() || self.restarting() || matches!(self, Self::Think | Self::Setting) }
 }
 
 /// What the window shows. Part of the live state.
@@ -23,6 +24,10 @@ pub struct Tuning {
     pub stage: Stage, pub game_id: String, pub game: String, pub ai: bool,
     /// Vanta can write these settings itself. Otherwise they are set in the game's menu.
     pub auto: bool,
+    /// Vanta can set them in the game's own menu while it runs.
+    pub live: bool,
+    /// The FPS the changes should bring.
+    pub expect: f32,
     pub left: f32, pub target: f32, pub before: Option<Shot>, pub after: Option<Shot>, pub changes: Vec<Change>, pub tips: Vec<Tip>,
     /// Title and address of the guides that were read.
     pub sources: Vec<(String, String)>,
@@ -35,7 +40,8 @@ pub struct Tuning {
 
 /// What the background part remembers about the game being tuned.
 #[derive(Clone)]
-pub struct Job { game: Game, exe: String, hz: f32, dlss: bool, scale: f32, gain: f32, first: Shot, last: Shot }
+pub struct Job { game: Game, exe: String, hz: f32, dlss: bool, scale: f32, gain: f32, first: Shot, last: Shot, goals: Vec<Goal>, /// The way back through the menu.
+    back: Vec<Goal> }
 
 /// What happens to the game's settings while it is closed.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -68,7 +74,6 @@ impl Core {
             (t.left, t.note) = (SECS, String::new());
         });
         if !again { *self.job.lock().unwrap() = None; }
-        self.say_on_screen(format!("Measuring for {SECS:.0} seconds. Keep playing normally."), true);
         Ok(())
     }
     pub fn tune_stop(&self) -> Result<(), String> {
@@ -86,7 +91,7 @@ impl Core {
         if !first { return self.compare(shot); }
         self.tuning_set(|t| { t.before = Some(shot); t.stage = Stage::Think; });
         let exe = win::process_path(pid).unwrap_or(g.exe.clone());
-        let job = Job { hz: win::screen_hz(pid), dlss: sensors::card().0.contains("RTX"), game: g, exe, scale: 1.0, gain: 1.0, first: shot, last: shot };
+        let job = Job { hz: win::screen_hz(pid), dlss: sensors::card().0.contains("RTX"), game: g, exe, scale: 1.0, gain: 1.0, first: shot, last: shot, goals: vec![], back: vec![] };
         *self.job.lock().unwrap() = Some(job.clone());
         if ai { self.plan_with_ai(job) } else { self.plan(&job, None) }
     }
@@ -105,6 +110,7 @@ impl Core {
         let (mut changes, mut tips, mut gain) = (vec![], vec![], 1.0);
         let by_ai = ai.is_some();
         let mut sources = vec![];
+        let mut goals = vec![];
         if let Some(p) = &p {
             let (mut at, g) = tune::choose(&p.ladders, &j.last, target, j.scale);
             gain = g;
@@ -119,30 +125,31 @@ impl Core {
                 gain = tune::effect(&p.ladders, &at, j.scale);
             }
             changes = p.changes(&at, &reasons);
+            goals = p.goals(&at);
             changes.extend(p.unlimit(target));
             if p.menu_upscaler && let Need::Card(n) = tune::need(&j.last, target) && n * (1.0 / gain) > 1.05 {
                 tips.push(Tip { name: if j.dlss { "DLSS".into() } else { "FSR or XeSS".into() }, value: "One step faster than now".into(), why: "Still short of the goal. Set this in the game's menu".into() });
             }
         } else if ai.is_none() { tips = tune::guide(&j.last, target, j.dlss); }
         if let Some(a) = ai { let known = p.as_ref().map_or(&[][..], |p| &p.ladders); tips.extend(a.menu.into_iter().filter(|m| !repeats(&m.name, known))); sources = a.sources; }
-        let auto = !changes.is_empty();
+        let live = !goals.is_empty();
+        let auto = changes.iter().any(|c| !c.edits.is_empty());
         let nothing = changes.is_empty() && tips.is_empty();
-        if let Some(x) = self.job.lock().unwrap().as_mut() { x.gain = gain; }
+        if let Some(x) = self.job.lock().unwrap().as_mut() { (x.gain, x.goals) = (gain, goals); }
         let note = if nothing { "Your settings already fit this PC. Nothing needs to change.".into() }
-            else if auto { String::new() }
+            else if auto || live { String::new() }
             else if p.is_some() { "The settings file already fits. What is left is in the game's own menu.".into() }
             else if tune::protected(&j.game) || cfg.anti_cheat == AntiCheat::On { "This game has anti-cheat, so Vanta does not touch its files. Set these in the game's menu.".into() }
             else { "Vanta does not know this game's settings file, so it changes nothing itself. Set these in the game's menu.".to_string() };
         let note = if !tips.is_empty() && matches!(tune::need(&j.last, target), Need::Card(n) | Need::Processor(n) if n > 1.03) { format!("{note} Vanta cannot see what the menu is set to now. Leave anything that is already lower.").trim().to_string() } else { note };
-        let n = changes.len() + tips.len();
         self.tuning_set(|t| {
             t.stage = if nothing { Stage::Done } else { Stage::Plan };
-            (t.auto, t.changes, t.tips, t.target, t.round) = (auto, changes, tips, target, t.round + 1);
+            (t.auto, t.live, t.changes, t.tips, t.target, t.round, t.expect) = (auto, live, changes, tips, target, t.round + 1, if gain > 1.02 { j.last.fps * gain } else { 0.0 });
             if by_ai { t.sources = sources; }
             // A reason why the AI did not answer stays in view.
             t.note = [std::mem::take(&mut t.note), note].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
         });
-        self.say_on_screen(if nothing { "Your settings already fit this PC".into() } else { format!("{n} suggestions ready. Open Vanta to see them.") }, true);
+        if nothing { self.say_on_screen("Your settings already fit this PC", true); }
     }
 
     fn plan_with_ai(&self, j: Job) {
@@ -224,6 +231,8 @@ impl Core {
             match how { Restart::Plain => return Ok(()), Restart::Back => return tune::undo(&j.game.id).map(|_| ()), Restart::Apply => {} }
             let p = self.own_profile(&j).ok_or("The game's settings file could not be read.")?;
             let extra = p.extra();
+            // Settings without a line in the file can only be set in the menu.
+            let changes: Vec<Change> = changes.into_iter().filter(|c| !c.edits.is_empty()).collect();
             let edits: Vec<Edit> = changes.iter().flat_map(|c| c.edits.clone()).chain(extra.iter().cloned()).collect();
             let old = tune::records().remove(&j.game.id);
             let mut r = old.clone().unwrap_or(Record { before: j.first, ..Default::default() });
@@ -250,6 +259,91 @@ impl Core {
         if self.stage() == Stage::Again { let k = self.config().key_tune; self.say_on_screen(if k.is_empty() { "Go back to the same place, then measure again in Vanta".to_string() } else { format!("Go back to the same place, then press {k}") }, true); }
         Ok(())
     }
+    /// The tuning key: always the next step, so nobody has to leave the game.
+    pub fn tune_key(self: &Arc<Self>) -> Result<(), String> {
+        let t = self.live.read().unwrap().tune.clone();
+        match t.stage {
+            Stage::Plan if t.live => self.tune_live(false),
+            Stage::Plan if t.auto => self.tune_restart(Restart::Apply),
+            Stage::Plan => { self.tune_ready()?; self.tune(t.ai) }
+            Stage::Setting => self.tune_stop(),
+            Stage::Done if t.worse && t.live => self.tune_live(true),
+            Stage::Done if t.worse && t.auto => self.tune_restart(Restart::Back),
+            _ => self.tune(false),
+        }
+    }
+
+    /// Sets the changes, or the values from before, in the game's own menu while it runs.
+    pub fn tune_live(self: &Arc<Self>, back: bool) -> Result<(), String> {
+        let was = self.live.read().unwrap().tune.clone();
+        let j = self.job.lock().unwrap().clone().ok_or("Measure the game first.")?;
+        let goals = if back { j.back.clone() } else { j.goals.clone() };
+        if was.stage.busy() || goals.is_empty() || !back && was.stage != Stage::Plan { return Err("There is nothing to set.".into()); }
+        self.tuning_set(|t| { t.stage = Stage::Setting; t.note.clear(); });
+        if std::env::var_os("VANTA_SNAP").is_some() {
+            // The hidden test mode never touches the screen, the mouse or the keys.
+            let done = goals.iter().enumerate().map(|(i, g)| (i, Outcome::Set(Some(if g.to == 0 { 1 } else { g.to - 1 })))).collect();
+            self.live_done(&j, was, &goals, done, None, back);
+            return Ok(());
+        }
+        let front = || win::process_path(win::foreground_pid()).is_some_and(|p| p.eq_ignore_ascii_case(&j.exe));
+        let end = Instant::now() + Duration::from_secs(60);
+        while !front() && self.stage() == Stage::Setting && Instant::now() < end { thread::sleep(Duration::from_millis(300)); }
+        // The card says to let go of the keys.
+        thread::sleep(Duration::from_millis(1200));
+        if self.stage() != Stage::Setting { return Ok(()); }
+        let mut done = vec![];
+        let r = menu::run(&mut menu::Player::new(|| self.stage() == Stage::Setting && front()), &goals, &mut done);
+        self.live_done(&j, was, &goals, done, r.err(), back);
+        Ok(())
+    }
+    /// Notes what the menu really took.
+    pub(crate) fn live_done(&self, j: &Job, was: Tuning, goals: &[Goal], done: Vec<(usize, Outcome)>, error: Option<String>, back: bool) {
+        let name = |g: &Goal, i: usize| g.values[i].split('|').next().unwrap_or_default().to_string();
+        let (mut made, mut ways, mut failed, mut fine) = (vec![], vec![], vec![], 0);
+        let p = self.own_profile(j);
+        for (i, o) in done {
+            let g = &goals[i];
+            match o {
+                Outcome::Set(from) => {
+                    let place = p.as_ref().and_then(|p| p.place(&g.id));
+                    let edits = place.zip(from).map(|((group, key), f)| vec![Edit { group, key, old: g.file[f].clone(), new: g.file[g.to].clone() }]).unwrap_or_default();
+                    made.push(Change { name: g.name.clone(), from: from.map_or("Other".into(), |f| name(g, f)), to: name(g, g.to), why: was.changes.iter().find(|c| c.name == g.name).map(|c| c.why.clone()).unwrap_or_default(), edits });
+                    if let Some(f) = from { ways.push(Goal { to: f, only_down: false, ..g.clone() }); }
+                }
+                Outcome::Already(_) => fine += 1,
+                Outcome::Failed(why) => failed.push(format!("{}: {why}", g.name)),
+            }
+        }
+        let bad = [failed.join(". "), error.clone().unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(". ");
+        if back {
+            if bad.is_empty() { let _ = tune::keep(&j.game.id, None); }
+            self.tuning_set(|t| *t = if bad.is_empty() { Tuning { rev: t.rev + 1, ..Default::default() } } else { Tuning { note: bad.clone(), ..was.clone() } });
+            return self.say_on_screen(if bad.is_empty() { "Your old settings are back".to_string() } else { bad }, true);
+        }
+        if let (false, Some(p)) = (made.is_empty(), &p) {
+            let old = tune::records().remove(&j.game.id);
+            let mut r = old.unwrap_or(Record { before: j.first, ..Default::default() });
+            r.changes = tune::join(r.changes, made.clone());
+            (r.when, r.game, r.file, r.ai, r.target, r.after) = (history::now(), j.game.name.clone(), p.doc.path.to_string_lossy().into(), was.ai, was.target, None);
+            if let Err(e) = tune::keep(&j.game.id, Some(r)) { self.notify(e); }
+        }
+        if let Some(x) = self.job.lock().unwrap().as_mut() {
+            // The first way back is the one to the user's own settings.
+            for w in ways { if !x.back.iter().any(|b| b.id == w.id) { x.back.push(w); } }
+        }
+        let count = made.len();
+        self.tuning_set(|t| {
+            if t.stage != Stage::Setting && error.is_none() { return; }
+            // Nothing done: the list stays, so it can be tried again or set by hand.
+            if count == 0 && !bad.is_empty() { *t = Tuning { note: bad.clone(), ..was.clone() }; return; }
+            (t.stage, t.rev) = (Stage::Again, t.rev + 1);
+            if count > 0 { t.changes = made.clone(); }
+            t.note = match (count, fine) { (0, _) => "Everything was already set.".to_string(), (n, 0) => format!("{n} set."), (n, m) => format!("{n} set, {m} already fine.") };
+            if !bad.is_empty() { t.note += &format!(" Not done: {bad}."); }
+        });
+    }
+
     /// The user made the changes in the game's menu and is ready to measure again.
     pub fn tune_ready(&self) -> Result<(), String> {
         let ok = { let l = self.live.read().unwrap(); l.tune.stage == Stage::Plan || l.tune.stage == Stage::Done && l.tune.worse };
@@ -268,10 +362,11 @@ impl Core {
         if planned.abs() > 0.05 { j.scale = (j.scale * (real / planned)).clamp(0.5, 2.0); }
         j.last = shot;
         *self.job.lock().unwrap() = Some(j.clone());
-        let (round, auto, edits) = { let mut l = self.live.write().unwrap(); let t = &mut l.tune; t.after = Some(shot); (t.round, t.auto, t.changes.iter().flat_map(|c| c.edits.clone()).collect::<Vec<_>>()) };
+        let (round, auto, live, edits) = { let mut l = self.live.write().unwrap(); let t = &mut l.tune; t.after = Some(shot); (t.round, t.auto, t.live, t.changes.iter().flat_map(|c| c.edits.clone()).collect::<Vec<_>>()) };
         let mut notes = vec![];
         if auto && let Some(mut r) = tune::records().remove(&j.game.id) {
-            let back = tune::reverted(Path::new(&r.file), &edits);
+            // A game writes its own menu changes when it likes, so then the file says nothing yet.
+            let back = if live { 0 } else { tune::reverted(Path::new(&r.file), &edits) };
             if back > 0 { notes.push(format!("The game put {back} of {} values back by itself, so those changes did not last.", edits.len())); }
             r.after = Some(shot);
             let _ = tune::keep(&j.game.id, Some(r));
@@ -288,7 +383,6 @@ impl Core {
         }
         notes.push(if short { "This is as far as these settings go. The rest is the limit of the PC or the game.".into() } else { "The game holds the goal.".into() });
         self.tuning_set(|t| { t.stage = Stage::Done; t.note = notes.join(" "); });
-        self.say_on_screen(format!("Tuning done: {:.0} FPS, before {:.0}", shot.fps, j.first.fps), true);
     }
 
     /// The changes did not help. The way back comes first, and what was measured is not learned from.
@@ -296,9 +390,8 @@ impl Core {
         let kept = tune::records().remove(&j.game.id);
         let written = kept.is_some();
         if let Some(mut r) = kept { r.after = Some(shot); let _ = tune::keep(&j.game.id, Some(r)); }
-        let what = if written { "Put the old settings back, or measure again if this was a heavier place than before." } else { "Set back what you changed in the game's menu, or measure again if this was a heavier place than before." };
-        self.tuning_set(|t| { (t.stage, t.worse, t.after, t.auto) = (Stage::Done, true, Some(shot), written); t.rev += 1; t.note = format!("Slower than before. {what}"); });
-        self.say_on_screen(format!("Slower: {:.0} FPS, before {:.0}. Open Vanta to go back.", shot.fps, j.last.fps), false);
+        let what = if written || !j.back.is_empty() { "Put the old settings back, or measure again if this was a heavier place than before." } else { "Set back what you changed in the game's menu, or measure again if this was a heavier place than before." };
+        self.tuning_set(|t| { (t.stage, t.worse, t.after, t.auto) = (Stage::Done, true, Some(shot), written); t.live = !j.back.is_empty(); t.rev += 1; t.note = format!("Slower than before. {what}"); });
     }
 
     pub fn tune_undo(&self, id: &str) -> Result<(), String> {
@@ -315,6 +408,39 @@ impl Core {
     pub fn tune_chat(&self) -> Result<(), String> { if self.job.lock().unwrap().is_none() { return Err("Measure the game first.".into()); } spawn_self("--tune-panel"); Ok(()) }
     fn launch(self: &Arc<Self>, id: String) -> Result<(), String> { self.exec(Cmd::Launch { id }) }
 }
+
+/// What the card over the game says about tuning.
+pub fn card(t: &Tuning, key: &str, hide: bool) -> Option<Card> {
+    let press = |s: &str| if key.is_empty() { vec![] } else { vec![(key.to_string(), s.to_string())] };
+    let mut c = Card::default();
+    match t.stage {
+        Stage::Idle => return None,
+        Stage::Measure | Stage::Check => { c.title = format!("Measuring, {:.0} s left", t.left.ceil()); c.note = "Keep playing normally.".into(); c.keys = press("Stop"); }
+        Stage::Think => { c.title = if t.ai { "Asking the AI" } else { "Choosing settings" }.into(); }
+        Stage::Plan => {
+            c.title = "Tuning ready".into();
+            c.rows = t.changes.iter().map(|c| [c.name.clone(), c.from.clone(), c.to.clone()]).chain(t.tips.iter().map(|x| [x.name.clone(), String::new(), x.value.clone()])).collect();
+            let gain = if t.expect > 0.0 { format!("Now {:.0} FPS. Expected: about {:.0}. ", t.before.map_or(0.0, |s| s.fps), t.expect) } else { String::new() };
+            c.note = gain + &t.note;
+            c.keys = press(if t.live { "Set them now, no restart" } else if t.auto { "Save your game first, then: change and restart" } else { "I set them, measure again" });
+        }
+        Stage::Setting => { c.title = "Vanta is setting the menu".into(); c.note = "Let go of the mouse and keys.".into(); c.keys = press("Stop"); }
+        Stage::Closing | Stage::Starting => return None,
+        Stage::Again => { c.title = "Now go back to the same place".into(); c.note = t.note.clone(); c.keys = press("Measure again"); }
+        Stage::Done => {
+            c.title = match (t.before, t.after) { (Some(a), Some(b)) => format!("{:.0} FPS, before {:.0}", b.fps, a.fps), _ => "Tuning done".into() };
+            c.note = t.note.clone();
+            if t.worse && (t.live || t.auto) { c.keys = press(if t.live { "Put the old settings back" } else { "Save first, then: old settings and restart" }); }
+        }
+        Stage::Failed => { c.title = "Tuning stopped".into(); c.note = t.note.clone(); c.keys = press("Try again"); }
+    }
+    if hide && matches!(t.stage, Stage::Plan | Stage::Again | Stage::Done | Stage::Failed) { c.keys.push((HIDE.into(), "Hide this".into())); }
+    Some(c)
+}
+/// A small list over the game, with the keys that go with it.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Card { pub title: String, pub rows: Vec<[String; 3]>, pub note: String, pub keys: Vec<(String, String)> }
+pub const HIDE: &str = "Alt+F6";
 
 /// Keeps gaming mode on while the game is only restarting.
 pub fn holds(l: &Live) -> bool { l.tune.stage.restarting() }
@@ -420,7 +546,7 @@ pub fn rehearse(core: &Arc<Core>, shot: Shot, id: &str, exe: &str, ai: bool) -> 
     if core.stage() == Stage::Again { core.compare(shot); return Ok(()); }
     let g = core.games.read().unwrap().iter().find(|g| g.id == id).cloned().ok_or("Game not found.")?;
     core.tuning_set(|t| *t = Tuning { stage: Stage::Think, game_id: g.id.clone(), game: g.name.clone(), ai, before: Some(shot), rev: t.rev, ..Default::default() });
-    let j = Job { game: g, exe: exe.into(), hz: 74.0, dlss: true, scale: 1.0, gain: 1.0, first: shot, last: shot };
+    let j = Job { game: g, exe: exe.into(), hz: 74.0, dlss: true, scale: 1.0, gain: 1.0, first: shot, last: shot, goals: vec![], back: vec![] };
     *core.job.lock().unwrap() = Some(j.clone());
     if ai { core.plan_with_ai(j) } else { core.plan(&j, None) }
     Ok(())

@@ -1,6 +1,6 @@
 //! Picks graphics settings for a game from what was measured, and writes them to the game's own file.
 //! Every value that can be written comes from a list the game is known to accept.
-use crate::{config::{self, Aim}, library::Game, win};
+use crate::{config::{self, Aim}, library::Game, menu::Goal, win};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, ops::Range, path::{Path, PathBuf}};
 
@@ -90,7 +90,16 @@ impl Doc {
     pub fn set(&mut self, group: &str, key: &str, v: &str) -> bool {
         // A value can never break out of its place.
         if v.contains(['\n', '\r', '<', '>', '"', '&']) { return false; }
-        match self.find(group, key) { Some(r) => { self.text.replace_range(r, v); true } None => false }
+        match self.find(group, key) { Some(r) => { self.text.replace_range(r, v); true } None => self.insert(group, key, v) }
+    }
+    /// Crimson Desert leaves out every quality level that equals its default, so a missing one is added.
+    fn insert(&mut self, group: &str, key: &str, v: &str) -> bool {
+        let Some(attr) = group.strip_prefix('@').filter(|_| key.ends_with("LevelSelect") && !self.text.contains(&format!("Name=\"{key}\""))) else { return false };
+        let Some(i) = self.text.find("<EngineOptionGraphics ") else { return false };
+        let Some(end) = self.text[i..].find('>').map(|n| i + n).filter(|&e| !self.text[..e].ends_with('/')) else { return false };
+        let kind = if attr == "_value" { "OptionStringVector" } else { "EnumSelectQualityLevel" };
+        self.text.insert_str(end + 1, &format!("\n\t\t\t<{kind} Name=\"{key}\" {attr}=\"{v}\"/>"));
+        true
     }
 }
 
@@ -98,7 +107,7 @@ impl Doc {
 /// Share of a frame's time one step costs, for the graphics card and the processor, and how much
 /// one step matters to the eye. These are starting estimates: the second measurement corrects them.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind { Upscale, Rays, Light, Shadows, Reflections, Fog, Occlusion, Effects, Post, Textures, Distance, Plants, Water, People, Shading, Surface, Hair, Smoothing }
+pub enum Kind { Upscale, Rays, Light, Shadows, Reflections, Fog, Occlusion, Effects, Post, Textures, Distance, Plants, Water, People, Shading, Surface, Hair, Smoothing, Model }
 impl Kind {
     fn cost(self) -> (f32, f32, f32) {
         match self {
@@ -106,7 +115,7 @@ impl Kind {
             Self::Reflections => (0.05, 0.0, 0.8), Self::Fog => (0.05, 0.0, 0.5), Self::Occlusion => (0.03, 0.0, 0.5), Self::Effects => (0.03, 0.01, 0.5),
             Self::Post => (0.03, 0.0, 0.5), Self::Textures => (0.01, 0.0, 1.6), Self::Distance => (0.03, 0.07, 1.1), Self::Plants => (0.05, 0.03, 0.8),
             Self::Water => (0.02, 0.0, 0.4), Self::People => (0.01, 0.08, 0.7), Self::Shading => (0.03, 0.0, 0.7), Self::Surface => (0.03, 0.0, 0.5),
-            Self::Hair => (0.12, 0.0, 0.6), Self::Smoothing => (0.03, 0.0, 0.9),
+            Self::Hair => (0.12, 0.0, 0.6), Self::Smoothing => (0.03, 0.0, 0.9), Self::Model => (0.18, 0.0, 0.3),
         }
     }
 }
@@ -115,7 +124,13 @@ impl Kind {
 pub struct Step { pub label: String, pub set: Vec<(String, String, String)> }
 /// One setting with every value it may get, lowest first.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Ladder { pub id: String, pub name: String, pub kind: Kind, pub steps: Vec<Step>, pub at: usize, floor: usize }
+pub struct Ladder { pub id: String, pub name: String, pub kind: Kind, pub steps: Vec<Step>, pub at: usize, floor: usize,
+    /// Share of a frame's time saved by going down from each step, where it was measured for this game.
+    cost: Vec<f32>,
+    /// The file says where it stands. Otherwise the game uses its default, which only its menu shows.
+    pub sure: bool,
+    /// Page and label in the game's menu, and every value the menu has there, if Vanta can work it.
+    menu: Option<(&'static str, &'static str, Vec<(String, String)>)> }
 
 fn same(a: &str, b: &str) -> bool { a.eq_ignore_ascii_case(b) || matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if (x - y).abs() < 1e-4) }
 
@@ -124,10 +139,12 @@ impl Ladder {
     fn new(doc: &Doc, id: &str, name: &str, kind: Kind, floor: usize, mut steps: Vec<Step>) -> Option<Self> {
         for s in &mut steps { s.set.retain(|(g, k, _)| doc.get(g, k).is_some()); }
         let at = steps.iter().rposition(|s| !s.set.is_empty() && s.set.iter().all(|(g, k, v)| doc.get(g, k).is_some_and(|x| same(x, v))))?;
-        (steps.len() > 1).then(|| Self { id: id.into(), name: name.into(), kind, floor: floor.min(at), steps, at })
+        (steps.len() > 1).then(|| Self { id: id.into(), name: name.into(), kind, floor: floor.min(at), steps, at, cost: vec![], sure: true, menu: None })
     }
     #[cfg(test)]
-    pub fn sample(id: &str, name: &str, kind: Kind, steps: Vec<Step>, at: usize) -> Self { Self { id: id.into(), name: name.into(), kind, steps, at, floor: 0 } }
+    pub fn sample(id: &str, name: &str, kind: Kind, steps: Vec<Step>, at: usize) -> Self { Self { id: id.into(), name: name.into(), kind, steps, at, floor: 0, cost: vec![], sure: true, menu: None } }
+    /// What going down from step `i` saves.
+    fn share(&self, i: usize, cpu: bool) -> f32 { let c = self.kind.cost(); if cpu { c.1 } else { self.cost.get(i).copied().unwrap_or(c.0) } }
 }
 
 fn step(label: &str, set: &[(&str, &str, &str)]) -> Step { Step { label: label.into(), set: set.iter().map(|(g, k, v)| (g.to_string(), k.to_string(), v.to_string())).collect() } }
@@ -282,22 +299,36 @@ fn unreal(doc: Doc) -> Option<Profile> {
 }
 
 /// Crimson Desert writes every quality level by name. The names are the ones in its own program file.
-fn crimson(doc: Doc) -> Profile {
+/// The costs follow Hardware Unboxed's test, in which few settings but the lighting matter.
+/// `old` is an RTX 20 or 30 card, on which DLSS 4.5 takes far more time than 4.0.
+fn crimson(doc: Doc, old: bool) -> Profile {
     use Kind::*;
     let mut l = vec![];
+    let names = ["Minimum", "Low", "Medium", "High", "Ultra", "Cinematic", "Maximum"];
     for (k, a, name, kind) in [("_textureQualityLevelSelect", "@_select", "Textures", Textures), ("_lightingQualityLevelSelect", "@_select", "Lighting", Light), ("_shadowQualityLevelSelect", "@_select", "Shadows", Shadows),
         ("_reflectionQualityLevelSelect", "@_select", "Reflections", Reflections), ("_volumetricFogQualityLevelSelect", "@_select", "Volumetric fog", Fog), ("_foliageDensityLevelSelect", "@_select", "Foliage", Plants), ("_modelQualityLevelSelect", "@_select", "Models", Distance),
         ("_waterQualityLevelSelect", "@_select", "Water", Water), ("_effectQualityLevelSelect", "@_select", "Effects", Effects), ("_simulationQualityLevelSelect", "@_select", "Simulation", Effects), ("_postProcessingQualityLevelSelect", "@_value", "Post effects", Post)] {
-        let names = ["Minimum", "Low", "Medium", "High", "Ultra", "Cinematic", "Maximum"];
         // The very top is offered only where it is already in use, as a way down.
         let top = if doc.get(a, k) == Some("Maximum") { 7 } else { 6 };
-        l.extend(Ladder::new(&doc, k, name, kind, 2, names[..top].iter().map(|n| step(n, &[(a, k, n)])).collect()));
+        let steps: Vec<Step> = names[..top].iter().map(|n| step(n, &[(a, k, n)])).collect();
+        let new = Ladder::new(&doc, k, name, kind, 2, steps.clone()).or_else(|| doc.get(a, k).is_none().then(|| Ladder { id: k.into(), name: name.into(), kind, steps, at: 3, floor: 2, cost: vec![], sure: false, menu: None }));
+        let (label, cost) = match name {
+            "Textures" => ("Texture Quality", [0.0; 7]), "Lighting" => ("Lighting Quality", [0.0, 0.015, 0.015, 0.015, 0.015, 0.087, 0.36]), "Shadows" => ("Shadow Quality", [0.0, 0.015, 0.015, 0.015, 0.015, 0.02, 0.02]),
+            "Reflections" => ("Reflection Quality", [0.005; 7]), "Volumetric fog" => ("Volumetric Fog Quality", [0.0, 0.015, 0.015, 0.015, 0.01, 0.01, 0.02]), "Foliage" => ("Foliage Density", [0.01; 7]), "Models" => ("Model Quality", [0.0, 0.016, 0.016, 0.016, 0.016, 0.038, 0.04]),
+            "Water" => ("Water Quality", [0.003; 7]), "Effects" => ("Effect Quality", [0.003; 7]), "Simulation" => ("Simulation Quality", [0.003; 7]), _ => ("Post-processing Effect Quality", [0.003; 7]),
+        };
+        l.extend(new.map(|x| Ladder { cost: cost.into(), menu: Some(("Graphics", label, names.iter().map(|n| (if *n == "Maximum" { "Maximum|Max".into() } else { n.to_string() }, n.to_string())).collect())), ..x }));
     }
     let listed = |v: &str| doc.text.contains(&format!("_mode=\"{v}\""));
     let sharp = [("Performance", "50%"), ("Balanced", "59%"), ("Quality", "67%"), ("Full resolution", "AA")];
+    let shown = [("Ultra Performance", "33%"), sharp[0], sharp[1], sharp[2], ("Full resolution|DLAA|Native AA", "AA")].map(|(n, v)| (n.to_string(), v.to_string())).to_vec();
     let up = Ladder::new(&doc, "_upscaleResolution", "Upscaling", Upscale, 0, sharp.iter().filter(|s| listed(s.1)).map(|(n, v)| step(n, &[("@_select", "_upscaleResolution", v)])).collect());
     let menu_upscaler = up.is_none();
-    l.extend(up);
+    l.extend(up.map(|x| Ladder { menu: Some(("Video", "Upscale Resolution", shown)), ..x }));
+    if old {
+        let v = ["NVIDIA DLSS 4.0", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.5 L"];
+        l.extend(Ladder::new(&doc, "_upscaleModeSelect", "DLSS version", Model, 0, v.iter().map(|v| step(v, &[("@_value", "_upscaleModeSelect", v)])).collect()).map(|x| Ladder { cost: vec![0.0, 0.18, 0.03], menu: Some(("Video", "Upscale Mode", v.map(|v| (v.to_string(), v.to_string())).to_vec())), ..x }));
+    }
     let also = vec![("@_selectPreset".into(), "<EngineOptionSave".into(), "Custom".into())];
     Profile { title: "Crimson Desert", ladders: l, limiter: None, cap: None, also, safe: true, menu_upscaler, doc }
 }
@@ -318,7 +349,7 @@ pub fn profile(exe: &str, dlss: bool) -> Option<Profile> {
         "rdr2.exe" => Doc::open(&rock.join(r"Red Dead Redemption 2\Settings\system.xml")).map(red_dead),
         "gta5_enhanced.exe" => Doc::open(&rock.join(r"GTAV Enhanced\settings.xml")).map(gta),
         "gta5.exe" => Doc::open(&rock.join(r"GTA V\settings.xml")).map(gta),
-        "crimsondesert.exe" => Doc::open(&env("LOCALAPPDATA").join(r"Pearl Abyss\CD\save\user_engine_option_save.xml")).map(crimson),
+        "crimsondesert.exe" => Doc::open(&env("LOCALAPPDATA").join(r"Pearl Abyss\CD\save\user_engine_option_save.xml")).map(|d| crimson(d, { let c = crate::sensors::card().0; c.contains("RTX 20") || c.contains("RTX 30") })),
         "sekiro.exe" => Doc::open(&env("APPDATA").join(r"Sekiro\GraphicsConfig.xml")).map(sekiro),
         "witcher3.exe" => {
             let f = if exe.to_lowercase().contains("x64_dx12") { "dx12user.settings" } else { "user.settings" };
@@ -390,16 +421,16 @@ pub fn choose(l: &[Ladder], s: &Shot, target: f32, scale: f32) -> (Vec<usize>, f
     let mut time = 1.0f32;
     // Estimates are least sure on the way up, so each round goes only so far.
     let most = |k: Kind| if k == Kind::Light { 1 } else { 2 };
-    let of = |k: Kind, cpu: bool| { let c = k.cost(); ((if cpu { c.1 } else { c.0 }) * scale).min(0.6) };
+    let of = |x: &Ladder, from: usize, cpu: bool| (x.share(from, cpu) * scale).min(0.6);
     // Overfull video memory makes every game stutter, whatever else is set.
     if full.is_some_and(|f| f > 0.95) && let Some(i) = l.iter().position(|x| x.kind == Kind::Textures && x.at > x.floor) { at[i] -= 1; }
     let mut lower = |goal: f32, cpu: bool| while time > goal {
-        let next = (0..l.len()).filter(|&i| at[i] > l[i].floor && l[i].kind != Kind::Textures && of(l[i].kind, cpu) >= 0.015)
+        let next = (0..l.len()).filter(|&i| at[i] > l[i].floor && l[i].kind != Kind::Textures && of(&l[i], at[i], cpu) >= 0.0149 * scale)
             // The further something is already lowered, the more the next step hurts.
-            .min_by(|&a, &b| { let hurt = |i: usize| l[i].kind.cost().2 * (1.0 + 0.7 * (l[i].steps.len() - 1 - at[i]) as f32) / of(l[i].kind, cpu); hurt(a).total_cmp(&hurt(b)) });
+            .min_by(|&a, &b| { let hurt = |i: usize| l[i].kind.cost().2 * (1.0 + 0.7 * (l[i].steps.len() - 1 - at[i]) as f32) / of(&l[i], at[i], cpu); hurt(a).total_cmp(&hurt(b)) });
         let Some(i) = next else { break };
+        time *= 1.0 - of(&l[i], at[i], cpu);
         at[i] -= 1;
-        time *= 1.0 - of(l[i].kind, cpu);
     };
     match need(s, target) {
         Need::Card(n) if n > 1.03 => lower(1.0 / n, false),
@@ -409,15 +440,15 @@ pub fn choose(l: &[Ladder], s: &Shot, target: f32, scale: f32) -> (Vec<usize>, f
             loop {
                 let can = |i: usize| {
                     let x = &l[i];
-                    if at[i] + 1 >= x.steps.len() || at[i] < x.at || at[i] >= x.at + most(x.kind) { return false; }
+                    if at[i] + 1 >= x.steps.len() || at[i] < x.at || at[i] >= x.at + most(x.kind) || !x.sure || x.kind == Kind::Model { return false; }
                     if x.kind == Kind::Textures { return full.is_some_and(|f| f < 0.7) && s.vram_total.is_some_and(|t| t >= 7.5); }
                     // Not when the processor is already close to its own limit.
                     if x.kind.cost().1 >= 0.03 && (s.cpu > 75.0 || s.core > 90.0) { return false; }
-                    time / (1.0 - of(x.kind, false)) <= room
+                    time / (1.0 - of(x, at[i] + 1, false)) <= room
                 };
-                let Some(i) = (0..l.len()).filter(|&i| can(i)).max_by(|&a, &b| { let gain = |i: usize| l[i].kind.cost().2 / (1.0 + 0.5 * at[i] as f32) / of(l[i].kind, false).max(0.02); gain(a).total_cmp(&gain(b)) }) else { break };
+                let Some(i) = (0..l.len()).filter(|&i| can(i)).max_by(|&a, &b| { let gain = |i: usize| l[i].kind.cost().2 / (1.0 + 0.5 * at[i] as f32) / of(&l[i], at[i] + 1, false).max(0.02); gain(a).total_cmp(&gain(b)) }) else { break };
                 at[i] += 1;
-                time /= 1.0 - of(l[i].kind, false);
+                time /= 1.0 - of(&l[i], at[i], false);
             }
         }
         _ => {}
@@ -427,7 +458,8 @@ pub fn choose(l: &[Ladder], s: &Shot, target: f32, scale: f32) -> (Vec<usize>, f
 
 /// The FPS factor that moving the settings to these places should bring.
 pub fn effect(l: &[Ladder], at: &[usize], scale: f32) -> f32 {
-    l.iter().zip(at).map(|(l, &a)| { let c = 1.0 - (l.kind.cost().0 * scale).min(0.6); c.powi(a as i32 - l.at as i32) }).product()
+    let cost = |l: &Ladder, i: usize| 1.0 - (l.share(i, false) * scale).min(0.6);
+    l.iter().zip(at).map(|(l, &a)| if a < l.at { (a + 1..=l.at).map(|i| 1.0 / cost(l, i)).product::<f32>() } else { (l.at + 1..=a).map(|i| cost(l, i)).product() }).product()
 }
 
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
@@ -444,7 +476,7 @@ fn why(k: Kind, up: bool) -> &'static str {
     if up { return if k == Kind::Textures { "Your video memory has room for it" } else { "There is speed to spare" }; }
     match k {
         Kind::Upscale => "Large gain, small loss of sharpness", Kind::Rays | Kind::Light => "Very heavy for its effect", Kind::Shadows => "Heavy, hard to notice while playing", Kind::Reflections => "Heavy, seen only in some places",
-        Kind::Fog => "Heavy, hard to tell apart", Kind::Hair => "Very heavy, small effect", Kind::People => "Work for the processor", Kind::Distance => "Work for the processor and the graphics card", Kind::Textures => "Video memory is full",
+        Kind::Fog => "Heavy, hard to tell apart", Kind::Hair => "Very heavy, small effect", Kind::People => "Work for the processor", Kind::Distance => "Work for the processor and the graphics card", Kind::Textures => "Video memory is full", Kind::Model => "4.5 is much slower on RTX 20 and 30 cards",
         _ => "Some gain, hard to notice",
     }
 }
@@ -454,9 +486,24 @@ impl Profile {
     pub fn changes(&self, at: &[usize], reasons: &BTreeMap<String, String>) -> Vec<Change> {
         self.ladders.iter().zip(at).filter(|(l, a)| l.at != **a).map(|(l, &a)| {
             let to = &l.steps[a];
-            Change { name: l.name.clone(), from: l.steps[l.at].label.clone(), to: to.label.clone(), why: reasons.get(&l.id).cloned().unwrap_or_else(|| why(l.kind, a > l.at).into()), edits: self.edits(&to.set) }
+            Change { name: l.name.clone(), from: if l.sure { l.steps[l.at].label.clone() } else { "Game default".into() }, to: to.label.clone(), why: reasons.get(&l.id).cloned().unwrap_or_else(|| why(l.kind, a > l.at).into()), edits: self.edits(&to.set) }
         }).collect()
     }
+    /// The same changes as steps in the game's own menu, for games whose menu Vanta can work.
+    pub fn goals(&self, at: &[usize]) -> Vec<Goal> {
+        let model = self.ladders.iter().zip(at).any(|(l, a)| l.kind == Kind::Model && l.at != *a);
+        let mut g: Vec<Goal> = self.ladders.iter().zip(at).filter_map(|(l, &a)| {
+            let (tab, label, all) = l.menu.as_ref()?;
+            // Another DLSS version may bring its own sharpness, so that is checked along with it.
+            if a == l.at && !(model && l.kind == Kind::Upscale) { return None; }
+            let to = all.iter().position(|v| v.0.split('|').any(|n| n == l.steps[a].label))?;
+            Some(Goal { id: l.id.clone(), name: l.name.clone(), tab, label, values: all.iter().map(|v| v.0.clone()).collect(), file: all.iter().map(|v| v.1.clone()).collect(), to, only_down: a <= l.at })
+        }).collect();
+        g.sort_by_key(|x| (x.tab != "Video", x.label != "Upscale Mode"));
+        g
+    }
+    /// Where the file keeps a setting.
+    pub fn place(&self, id: &str) -> Option<(String, String)> { let s = self.ladders.iter().find(|l| l.id == id)?.steps.first()?.set.first()?; Some((s.0.clone(), s.1.clone())) }
     fn edits(&self, set: &[(String, String, String)]) -> Vec<Edit> {
         set.iter().filter_map(|(g, k, v)| { let old = self.doc.get(g, k)?; (!same(old, v)).then(|| Edit { group: g.clone(), key: k.clone(), old: old.into(), new: v.clone() }) }).collect()
     }
@@ -501,14 +548,14 @@ pub fn write(id: &str, file: &Path, edits: &[Edit]) -> Result<(), String> {
 }
 
 /// Edits that are no longer in the file, because the game put its own values back.
-pub fn reverted(file: &Path, edits: &[Edit]) -> usize { Doc::open(file).map_or(0, |d| edits.iter().filter(|e| d.get(&e.group, &e.key).is_none_or(|v| !same(v, &e.new))).count()) }
+pub fn reverted(file: &Path, edits: &[Edit]) -> usize { Doc::open(file).map_or(0, |d| edits.iter().filter(|e| d.get(&e.group, &e.key).map_or(!e.group.starts_with('@'), |v| !same(v, &e.new))).count()) }
 
 /// Puts the old values back. What the user has changed since then stays.
 pub fn undo(id: &str) -> Result<usize, String> {
     let r = records().remove(id).ok_or("There is nothing to undo for this game.")?;
     let path = Path::new(&r.file);
     let d = Doc::open(path).ok_or("The game's settings file could not be read.")?;
-    let back: Vec<Edit> = r.changes.iter().flat_map(|c| &c.edits).chain(&r.extra).filter(|e| d.get(&e.group, &e.key).is_some_and(|v| same(v, &e.new))).map(|e| Edit { new: e.old.clone(), old: e.new.clone(), ..e.clone() }).collect();
+    let back: Vec<Edit> = r.changes.iter().flat_map(|c| &c.edits).chain(&r.extra).filter(|e| d.get(&e.group, &e.key).map_or(e.group.starts_with('@'), |v| same(v, &e.new))).map(|e| Edit { new: e.old.clone(), old: e.new.clone(), ..e.clone() }).collect();
     write(id, path, &back)?;
     // The next first change starts from here.
     let _ = keep(id, None);
@@ -591,16 +638,22 @@ mod tests {
         let p = red_dead(doc("d.xml", RDR.as_bytes()));
         assert_eq!(p.ladders.iter().map(|l| (l.name.as_str(), l.at)).collect::<Vec<_>>(), [("Shadows", 3), ("Reflections", 2), ("Reflection smoothing", 1)]);
     }
-    const CRIMSON: &str = "<EngineOptionSave ReflectObjectXMLDataVersion=\"9\" _selectPreset=\"High\">\n\t<EnumSelectResolutionScale Name=\"_upscaleResolution\" _select=\"59%\">\n\t\t<E _mode=\"67%\"/><E _mode=\"59%\"/><E _mode=\"50%\"/>\n\t</EnumSelectResolutionScale>\n\t<EnumSelectQualityLevel Name=\"_shadowQualityLevelSelect\" _select=\"Medium\"/>\n\t<EnumSelectQualityLevel Name=\"_lightingQualityLevelSelect\" _select=\"Cinematic\"/>\n\t<EnumSelectQualityLevel Name=\"_waterQualityLevelSelect\"/>\n\t<OptionStringVector Name=\"_postProcessingQualityLevelSelect\" _value=\"Cinematic\"/>\n</EngineOptionSave>\n";
+    const CRIMSON: &str = "<EngineOptionSave ReflectObjectXMLDataVersion=\"9\" _selectPreset=\"High\">\n\t<OptionStringVector Name=\"_upscaleModeSelect\" _value=\"NVIDIA DLSS 4.5\"/>\n\t<EnumSelectResolutionScale Name=\"_upscaleResolution\" _select=\"59%\">\n\t\t<E _mode=\"67%\"/><E _mode=\"59%\"/><E _mode=\"50%\"/>\n\t</EnumSelectResolutionScale>\n\t<EnumSelectQualityLevel Name=\"_shadowQualityLevelSelect\" _select=\"Medium\"/>\n\t<EnumSelectQualityLevel Name=\"_lightingQualityLevelSelect\" _select=\"Cinematic\"/>\n\t<EnumSelectQualityLevel Name=\"_waterQualityLevelSelect\"/>\n\t<OptionStringVector Name=\"_postProcessingQualityLevelSelect\" _value=\"Cinematic\"/>\n</EngineOptionSave>\n";
     #[test]
     fn crimson_desert_is_read_and_only_lowered_when_slow() {
-        let mut p = crimson(doc("u.xml", CRIMSON.as_bytes()));
-        // Water has no value of its own here, so it is left alone.
-        assert_eq!(p.ladders.iter().map(|l| (l.name.as_str(), l.steps[l.at].label.as_str())).collect::<Vec<_>>(), [("Lighting", "Cinematic"), ("Shadows", "Medium"), ("Post effects", "Cinematic"), ("Upscaling", "Balanced")]);
+        let mut p = crimson(doc("u.xml", CRIMSON.as_bytes()), true);
+        // The others have no line of their own, so the game uses its default for them.
+        assert_eq!(p.ladders.iter().filter(|l| l.sure).map(|l| (l.name.as_str(), l.steps[l.at].label.as_str())).collect::<Vec<_>>(), [("Lighting", "Cinematic"), ("Shadows", "Medium"), ("Post effects", "Cinematic"), ("Upscaling", "Balanced"), ("DLSS version", "NVIDIA DLSS 4.5")]);
         let (at, gain) = choose(&p.ladders, &shot(52.0, Some(99.0)), 75.0, 1.0);
-        assert!(gain > 1.2 && at.iter().zip(&p.ladders).all(|(a, l)| *a <= l.at && *a >= l.floor));
+        let g = p.goals(&at);
+        assert_eq!((g[0].label, g[0].to, g[1].label, g[1].values[g[1].to].as_str(), g[1].file[g[1].to].as_str()), ("Upscale Mode", 0, "Upscale Resolution", "Performance", "50%"));
+        assert!((gain - effect(&p.ladders, &at, 1.0)).abs() < 0.01 && gain > 1.4 && at.iter().zip(&p.ladders).all(|(a, l)| *a <= l.at && *a >= l.floor));
         assert_eq!(p.extra().len(), 1);
         assert!(p.doc.set("@_select", "_lightingQualityLevelSelect", "High") && p.doc.set("@_selectPreset", "<EngineOptionSave", "Custom") && p.doc.set("@_value", "_postProcessingQualityLevelSelect", "Low"));
+        // A missing one is added, but nothing is ever written twice or outside its group.
+        let mut d = doc("v.xml", b"<A>\n<EngineOptionGraphics Name=\"g\" T=\"x\">\n</EngineOptionGraphics>\n</A>");
+        assert!(d.set("@_select", "_waterQualityLevelSelect", "Low") && d.set("@_select", "_waterQualityLevelSelect", "High") && !d.set("@_select", "_upscaleResolution", "50%") && !d.set("graphics", "x", "1"));
+        assert_eq!(d.text, "<A>\n<EngineOptionGraphics Name=\"g\" T=\"x\">\n\t\t\t<EnumSelectQualityLevel Name=\"_waterQualityLevelSelect\" _select=\"High\"/>\n</EngineOptionGraphics>\n</A>");
         assert!(!p.doc.set("@_select", "_waterQualityLevelSelect", "Low") && !p.doc.set("@_select", "_postProcessingQualityLevelSelect", "Low"));
         assert_eq!(p.doc.text, CRIMSON.replace("_selectPreset=\"High\"", "_selectPreset=\"Custom\"").replace("lightingQualityLevelSelect\" _select=\"Cinematic", "lightingQualityLevelSelect\" _select=\"High").replace("_value=\"Cinematic", "_value=\"Low"));
     }

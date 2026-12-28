@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::{P
 pub enum Cmd {
     Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit, Sync,
     FlushDns, ReconnectWifi, Rescan, Setup, SetKey { key: String }, NewPhoneCode, Usb,
-    Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
+    Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneLive, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
     /// Only in the hidden test mode.
     TuneTry { shot: crate::tune::Shot, id: String, exe: String, ai: bool },
     DeleteReport { id: String }, DeleteClip { path: String },
@@ -46,6 +46,8 @@ pub struct Core {
     /// The game just started from here, which may open behind another window.
     awaited: Mutex<Option<(String, Instant)>>,
     /// The game being tuned.
+    /// The stage the card over the game shows, and since when.
+    card_seen: Mutex<Option<(crate::tuner::Stage, u8, Instant)>>,
     pub(crate) job: Mutex<Option<crate::tuner::Job>>,
 }
 
@@ -62,7 +64,7 @@ impl Core {
         let cfg = Config::load();
         Arc::new(Self { overlay_on: AtomicBool::new(cfg.overlay_auto), flash: Mutex::new(None), games: RwLock::new(library::scan(&cfg)), cfg: RwLock::new(cfg), live: RwLock::default(), token: win::random_token(), port: AtomicU32::new(0), shot: Mutex::new(None), main_thread, link: Link::new(),
             quitting: AtomicBool::new(false), active: Mutex::new(None), recorder: Mutex::new(None), seen_ui: AtomicU64::new(0), start: Instant::now(), preview: AtomicU64::new(0), bench: AtomicBool::new(false),
-            game_front: AtomicBool::new(false), declined: AtomicBool::new(false), awaited: Mutex::new(None), job: Mutex::new(None) })
+            game_front: AtomicBool::new(false), declined: AtomicBool::new(false), awaited: Mutex::new(None), card_seen: Mutex::new(None), job: Mutex::new(None) })
     }
     fn now(&self) -> u64 { self.start.elapsed().as_secs() + 100 }
     pub fn touch(&self) { self.seen_ui.store(self.now(), Relaxed); }
@@ -70,6 +72,20 @@ impl Core {
     pub fn config(&self) -> Config { self.cfg.read().unwrap().clone() }
     pub fn notify(&self, s: impl Into<String>) { let mut l = self.live.write().unwrap(); l.notice = s.into(); l.notice_id += 1; }
     pub fn overlay_visible(&self) -> bool { self.now() < self.preview.load(Relaxed) || self.overlay_on.load(Relaxed) && self.game_front.load(Relaxed) }
+    fn show_card(&self) { *self.card_seen.lock().unwrap() = None; }
+    /// The tuning card, while the game is in front and nobody hid it.
+    pub fn card(&self, hide: bool) -> Option<crate::tuner::Card> {
+        use crate::tuner::Stage;
+        if !self.game_front.load(Relaxed) { return None; }
+        let l = self.live.read().unwrap();
+        if l.tune.stage == Stage::Idle || l.game.as_deref() != Some(&l.tune.game) { return None; }
+        let mut seen = self.card_seen.lock().unwrap();
+        let since = match *seen { Some((s, r, t)) if s == l.tune.stage && r == l.tune.round => t, _ => { let t = Instant::now(); *seen = Some((l.tune.stage, l.tune.round, t)); t } };
+        // Good news leaves by itself; a hidden card has an old date.
+        let end = match l.tune.stage { Stage::Done if !l.tune.worse => 20, Stage::Failed => 20, _ => 1800 };
+        if since.elapsed().as_secs() >= end { return None; }
+        crate::tuner::card(&l.tune, &self.cfg.read().unwrap().key_tune, hide)
+    }
     pub fn flash(&self) -> Option<(String, bool)> { let mut f = self.flash.lock().unwrap(); if f.as_ref().is_some_and(|f| f.2 < Instant::now()) { *f = None; } f.as_ref().map(|f| (f.0.clone(), f.1)) }
     /// Shows a message on the screen itself, for things done by hotkey during a game.
     pub(crate) fn say_on_screen(&self, s: impl Into<String>, good: bool) {
@@ -163,6 +179,9 @@ impl Core {
             Cmd::TuneApply => self.tune_restart(crate::tuner::Restart::Apply)?,
             Cmd::TuneBack => self.tune_restart(crate::tuner::Restart::Back)?,
             Cmd::TuneRestart => self.tune_restart(crate::tuner::Restart::Plain)?,
+            Cmd::TuneLive => self.tune_live(self.live.read().unwrap().tune.stage != crate::tuner::Stage::Plan)?,
+            Cmd::TuneKey => { self.show_card(); if let Err(e) = self.tune_key() { self.say_on_screen(e.clone(), false); return Err(e); } }
+            Cmd::TuneHide => { let t = self.live.read().unwrap().tune.clone(); *self.card_seen.lock().unwrap() = Some((t.stage, t.round, Instant::now() - Duration::from_secs(3600))); self.post(MSG_FLASH); }
             Cmd::TuneReady => self.tune_ready()?,
             Cmd::TuneStop => self.tune_stop()?,
             Cmd::TuneUndo { id } => self.tune_undo(&id)?,

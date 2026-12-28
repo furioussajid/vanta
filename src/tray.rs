@@ -122,6 +122,7 @@ pub fn run(background: bool) {
         let mut keys = None;
         hotkeys(&core, &mut keys);
         let mut overlay = Overlay::new();
+        let mut hiding = false;
         let mut phone = None;
         let sync_phone = |core: &Arc<Core>, phone: &mut Option<(u16, Arc<tiny_http::Server>)>| {
             let c = core.config();
@@ -139,11 +140,18 @@ pub fn run(background: bool) {
             match m.message {
                 WM_TIMER | MSG_FLASH if m.hwnd.is_null() => if let Some(o) = &mut overlay {
                     let (v, note) = (core.overlay_visible(), core.flash());
-                    if !v && note.is_none() && !o.busy() { continue; }
+                    // The key that hides the card belongs to Vanta only while there is a card.
+                    let mut card = core.card(hiding);
+                    if card.is_some() != hiding {
+                        hiding = card.is_some() && win::parse_hotkey(crate::tuner::HIDE).is_some_and(|(m, k)| RegisterHotKey(null_mut(), 6, m, k) != 0);
+                        if !hiding { UnregisterHotKey(null_mut(), 6); }
+                        card = core.card(hiding);
+                    }
+                    if !v && note.is_none() && card.is_none() && !o.busy() { continue; }
                     let (c, l) = (core.cfg.read().unwrap().clone(), core.live.read().unwrap().clone());
-                    o.update(&c, &l, v, note);
+                    o.update(&c, &l, v, note, card);
                 },
-                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, 4 => Cmd::Bench, _ => Cmd::Tune { ai: false } }),
+                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, 4 => Cmd::Bench, 6 => Cmd::TuneHide, _ => Cmd::TuneKey }),
                 MSG_CONFIG if m.hwnd.is_null() => { hotkeys(&core, &mut keys); sync_phone(&core, &mut phone); }
                 MSG_QUIT if m.hwnd.is_null() => break,
                 x => { if x == restarted { Shell_NotifyIconW(NIM_ADD, &n); } TranslateMessage(&m); DispatchMessageW(&m); }
@@ -154,7 +162,7 @@ pub fn run(background: bool) {
         let _ = std::fs::remove_file(crate::config::data_dir().join("runtime.json"));
         // Reopened apps are still being put away. Let go of what a new Vanta needs, then finish that.
         if let Some((_, s)) = phone.take() { s.unblock(); s.unblock(); }
-        for i in 1..=5 { UnregisterHotKey(null_mut(), i); }
+        for i in 1..=6 { UnregisterHotKey(null_mut(), i); }
         CloseHandle(only);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while crate::gaming::settling() && std::time::Instant::now() < end { std::thread::sleep(std::time::Duration::from_millis(200)); }

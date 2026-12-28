@@ -1,6 +1,6 @@
 //! In-game overlay. Either a click-through window drawn on the CPU a few times
 //! a second, or text handed to RTSS, which can draw over exclusive fullscreen.
-use crate::{config::*, frames, state::Live, win::wide};
+use crate::{config::*, frames, state::Live, tuner::Card, win::wide};
 use ab_glyph::{Font as _, FontVec as Font, PxScale, ScaleFont, point};
 use std::ptr::null_mut;
 use tiny_skia::*;
@@ -18,7 +18,7 @@ fn look(c: &Config) -> Look {
     }
 }
 
-pub struct Overlay { hwnd: HWND, note: HWND, noted: bool, font: Font, bold: Font, slot: Option<usize>, shown: bool }
+pub struct Overlay { hwnd: HWND, note: HWND, noted: bool, tune: HWND, card: Option<Card>, font: Font, bold: Font, slot: Option<usize>, shown: bool }
 
 /// The library sizes text by line height; the rest of this file uses em size.
 fn px(f: &Font, size: f32) -> PxScale { PxScale::from(size * f.height_unscaled() / f.units_per_em().unwrap_or(2048.0)) }
@@ -205,6 +205,54 @@ pub fn draw_note(c: &Config, text: &str, good: bool, font: &Font, bold: &Font) -
     cv.px
 }
 
+/// The tuning card: what changes, and the key for the next step.
+pub fn draw_card(c: &Config, d: &Card, font: &Font, bold: &Font) -> Pixmap {
+    let (k, s) = (look(c), c.overlay_scale);
+    let probe = Canvas { s, px: Pixmap::new(1, 1).unwrap(), font, bold };
+    let widest = |i: usize, size: f32, b: bool| d.rows.iter().map(|r| probe.width(&r[i], size, b)).fold(0.0, f32::max);
+    let (a, b) = (widest(0, 17.0, false), widest(1, 17.0, false));
+    let (x0, xb) = (20.0, 20.0 + a + 22.0);
+    let xc = xb + if b > 0.0 { b + 22.0 } else { 0.0 };
+    let keys = d.keys.iter().map(|x| probe.width(&x.0, 18.0, true) + 34.0 + probe.width(&x.1, 17.0, false)).fold(0.0, f32::max);
+    let w = [xc + widest(2, 19.0, true) + 20.0, x0 * 2.0 + keys, x0 * 2.0 + probe.width(&d.title, 27.0, true), 330.0].into_iter().fold(0.0, f32::max).min(620.0);
+    let mut lines = vec![String::new()];
+    for word in d.note.split_whitespace() {
+        let last = lines.last_mut().unwrap();
+        let next = if last.is_empty() { word.to_string() } else { format!("{last} {word}") };
+        if probe.width(&next, 16.0, false) > w - 2.0 * x0 && !last.is_empty() { lines.push(word.into()); } else { *last = next; }
+    }
+    lines.retain(|l| !l.is_empty());
+    let part = |n: usize, each: f32| if n == 0 { 0.0 } else { n as f32 * each + 12.0 };
+    let h = 48.0 + part(d.rows.len(), 26.0) + part(lines.len(), 21.0) + part(d.keys.len(), 30.0) + 6.0;
+    let mut cv = Canvas { s, px: Pixmap::new((w * s).ceil() as u32, (h * s).ceil() as u32).unwrap(), font, bold };
+    let (pw, ph) = (cv.px.width() as f32, cv.px.height() as f32);
+    if let Some(p) = rounded(pw, ph, 12.0 * s) { cv.px.fill_path(&p, &paint([k.bg[0], k.bg[1], k.bg[2], 235]), FillRule::Winding, Transform::identity(), None); }
+    cv.text(&d.title, x0, 35.0, 27.0, true, k.accent);
+    let mut y = 48.0;
+    for r in &d.rows {
+        cv.text(&r[0], x0, y + 19.0, 17.0, false, k.dim);
+        cv.text(&r[1], xb, y + 19.0, 17.0, false, k.dim);
+        cv.text(&r[2], xc, y + 19.0, 19.0, true, k.text);
+        y += 26.0;
+    }
+    if !d.rows.is_empty() { y += 12.0; }
+    for l in &lines { cv.text(l, x0, y + 15.0, 16.0, false, k.text); y += 21.0; }
+    if !lines.is_empty() { y += 12.0; }
+    for (key, what) in &d.keys {
+        let kw = cv.width(key, 18.0, true) + 16.0;
+        cv.bar(x0, y, kw, 25.0, [k.accent[0], k.accent[1], k.accent[2], 255]);
+        cv.text(key, x0 + 8.0, y + 19.0, 18.0, true, [8, 9, 14]);
+        cv.text(what, x0 + kw + 10.0, y + 18.5, 17.0, false, k.text);
+        y += 30.0;
+    }
+    cv.px
+}
+/// The same card as plain lines, for games that only RTSS can draw over.
+fn card_text(d: &Card) -> String {
+    let rows = d.rows.iter().map(|r| format!("{}: {}", r[0], r[2]));
+    [d.title.clone()].into_iter().chain(rows).chain((!d.note.is_empty()).then(|| d.note.clone())).chain(d.keys.iter().map(|k| format!("[{}] {}", k.0, k.1))).collect::<Vec<_>>().join("\n")
+}
+
 pub fn fonts() -> Option<(Font, Font)> {
     let f = |b: &[u8]| Font::try_from_vec(b.to_vec()).ok();
     Some((f(include_bytes!("../assets/Barlow-Medium.ttf"))?, f(include_bytes!("../assets/BarlowCondensed-SemiBold.ttf"))?))
@@ -260,21 +308,29 @@ impl Overlay {
             wc.lpszClassName = class.as_ptr();
             RegisterClassW(&wc);
             let make = || CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), inst, null_mut());
-            let (hwnd, note) = (make(), make());
-            (!hwnd.is_null()).then_some(Self { hwnd, note, noted: false, font, bold, slot: None, shown: false })
+            let (hwnd, note, tune) = (make(), make(), make());
+            (!hwnd.is_null()).then_some(Self { hwnd, note, noted: false, tune, card: None, font, bold, slot: None, shown: false })
         }
     }
 
     /// Something of it is on the screen, so it still has to be updated or taken away.
-    pub fn busy(&self) -> bool { self.shown || self.noted || self.slot.is_some() }
+    pub fn busy(&self) -> bool { self.shown || self.noted || self.card.is_some() || self.slot.is_some() }
 
-    pub fn update(&mut self, c: &Config, l: &Live, visible: bool, note: Option<(String, bool)>) {
-        let rtss = (visible || note.is_some()) && !l.anti_cheat && match c.overlay_engine { OverlayEngine::Window => false, OverlayEngine::Rtss => true, OverlayEngine::Auto => exclusive_fullscreen() } && frames::rtss_open(false).is_some();
+    pub fn update(&mut self, c: &Config, l: &Live, visible: bool, note: Option<(String, bool)>, card: Option<Card>) {
+        let rtss = (visible || note.is_some() || card.is_some()) && !l.anti_cheat && match c.overlay_engine { OverlayEngine::Window => false, OverlayEngine::Rtss => true, OverlayEngine::Auto => exclusive_fullscreen() } && frames::rtss_open(false).is_some();
         if rtss {
             let line = note.as_ref().map(|n| format!("<C={}>{}<C>", if n.1 { "FFFFFF" } else { "FF4D5A" }, n.0));
-            self.rtss(Some(&[line, visible.then(|| osd_text(c, l))].into_iter().flatten().collect::<Vec<_>>().join("\n")));
+            self.rtss(Some(&[line, visible.then(|| osd_text(c, l)), card.as_ref().map(card_text)].into_iter().flatten().collect::<Vec<_>>().join("\n")));
         } else if self.slot.is_some() { self.rtss(None); }
         if visible && !rtss { self.window(c, l); } else if self.shown { unsafe { ShowWindow(self.hwnd, SW_HIDE) }; self.shown = false; }
+        let card = card.filter(|_| !rtss && !self.tune.is_null());
+        if card != self.card {
+            match &card {
+                Some(k) => show(self.tune, &draw_card(c, k, &self.font, &self.bold), true, |r, w, h| POINT { x: r.right - w - 24, y: r.top + ((r.bottom - r.top - h) / 2).max(16) }),
+                None => { unsafe { ShowWindow(self.tune, SW_HIDE) }; }
+            }
+            self.card = card;
+        }
         match note.filter(|_| !rtss && !self.note.is_null()) {
             Some((t, good)) => { let px = draw_note(c, &t, good, &self.font, &self.bold); show(self.note, &px, true, |r, w, _| POINT { x: (r.left + r.right - w) / 2, y: r.top + 56 }); self.noted = true; }
             None => if self.noted { unsafe { ShowWindow(self.note, SW_HIDE) }; self.noted = false; }
@@ -310,7 +366,7 @@ impl Overlay {
         self.slot = text.map(|_| i);
     }
 }
-impl Drop for Overlay { fn drop(&mut self) { if self.slot.is_some() { self.rtss(None); } unsafe { DestroyWindow(self.hwnd); DestroyWindow(self.note); } } }
+impl Drop for Overlay { fn drop(&mut self) { if self.slot.is_some() { self.rtss(None); } unsafe { DestroyWindow(self.hwnd); DestroyWindow(self.note); DestroyWindow(self.tune); } } }
 
 /// RTSS text is not UTF-8, so stay with plain ASCII.
 fn osd_text(c: &Config, l: &Live) -> String {
@@ -352,6 +408,17 @@ mod tests {
             let p = draw_note(&Config::default(), t, good, &f, &b);
             assert!(p.width() > 200);
             if let Ok(d) = std::env::var("VANTA_SHOTS") { p.save_png(format!("{d}/note_{n}.png")).unwrap(); }
+        }
+        use crate::{tune::{Change, Shot}, tuner::{Stage, Tuning, card}};
+        let ch = |a: &str, b: &str, c: &str| Change { name: a.into(), from: b.into(), to: c.into(), ..Default::default() };
+        let s = |fps| Some(Shot { fps, ..Default::default() });
+        let t = Tuning { stage: Stage::Plan, live: true, expect: 71.0, before: s(57.0), changes: vec![ch("DLSS version", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.0"), ch("Lighting", "Cinematic", "High"), ch("Shadows", "Medium", "Low")], ..Default::default() };
+        for (n, t) in [("plan", t.clone()), ("worse", Tuning { stage: Stage::Done, worse: true, after: s(50.0), note: "Slower than before. Put the old settings back, or measure again if this was a heavier place than before.".into(), ..t.clone() }), ("again", Tuning { stage: Stage::Again, note: "3 set.".into(), ..t })] {
+            let d = card(&t, "Alt+F7", true).unwrap();
+            assert_eq!(d.keys.len(), 2);
+            let p = draw_card(&Config::default(), &d, &f, &b);
+            assert!(p.width() > 300 && p.height() > 100);
+            if let Ok(d) = std::env::var("VANTA_SHOTS") { p.save_png(format!("{d}/card_{n}.png")).unwrap(); }
         }
         for theme in [ThemeKind::Minimal, ThemeKind::Neon, ThemeKind::Glass] {
             for style in [OverlayStyle::Minimal, OverlayStyle::Compact, OverlayStyle::Full] {

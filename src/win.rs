@@ -433,6 +433,25 @@ fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
 }
 pub fn press(vk: u16) { send(&[key_input(vk, 0, 0), key_input(vk, 0, KEYEVENTF_KEYUP)]); }
+/// Presses a key by its place on the keyboard, which is what games listen to.
+pub fn press_scan(scan: u16) {
+    send(&[key_input(0, scan, KEYEVENTF_SCANCODE)]);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    send(&[key_input(0, scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)]);
+}
+/// Puts the mouse at a place on the screen. The small extra move is for games that follow movement only.
+pub fn point(x: i32, y: i32) { unsafe { SetCursorPos(x, y) }; mouse(1, 0, 0, MOUSEEVENTF_MOVE); mouse(-1, 0, 0, MOUSEEVENTF_MOVE); }
+pub fn left_click() { mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN); std::thread::sleep(std::time::Duration::from_millis(60)); mouse(0, 0, 0, MOUSEEVENTF_LEFTUP); }
+/// Place and size of what the window in front shows.
+pub fn front_area() -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::{Foundation::{POINT, RECT}, Graphics::Gdi::ClientToScreen};
+    unsafe {
+        let h = GetForegroundWindow();
+        let (mut r, mut p): (RECT, POINT) = (std::mem::zeroed(), std::mem::zeroed());
+        if h.is_null() || GetClientRect(h, &mut r) == 0 || ClientToScreen(h, &mut p) == 0 { return (0, 0, 0, 0); }
+        (p.x, p.y, r.right, r.bottom)
+    }
+}
 pub fn type_text(s: &str) {
     for u in s.encode_utf16() { send(&[key_input(0, u, KEYEVENTF_UNICODE), key_input(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]); }
 }
