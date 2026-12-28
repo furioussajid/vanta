@@ -60,8 +60,8 @@ The window does not use OpenGL or any other graphics card drawing, because those
 ## Updates, controller and storage
 
 - `src/update.rs` asks GitHub for the latest release once a day. It takes only `VantaSetup.exe` from this repository, and only if its size and SHA-256 match what GitHub lists. A release must therefore be tagged `v<number>` with that number equal to the major version in `Cargo.toml`.
-- `src/pad.rs` reads controllers through XInput and plays vibrations. `src/ui/pad.rs` turns buttons into steps and moves egui's focus to the nearest widget. It reads the controller only while the window is in front.
-- `src/ui/storage.rs` adds up the files in each game's folder in the background and remembers the result for six hours in `sizes.json`.
+- `src/pad.rs` reads controllers through XInput and plays vibrations. `src/ui/pad.rs` turns buttons into steps and moves egui's focus to the nearest widget. Widgets that show by themselves that they are chosen call `own_mark`, so they get no second outline. It reads the controller only while the window is in front.
+- `src/ui/storage.rs` adds up the files in each game's folder in the background and remembers the result for six hours in `sizes.json`. Uninstall never deletes files itself: it opens Steam's own dialog, or the uninstaller that Windows lists for exactly that folder, or shows the folder if there is none.
 - In hidden tests, `<VANTA_SNAP>.pad` holds the pressed buttons as a number, `<VANTA_SNAP>.buzz` lists the vibrations, and `VANTA_UPDATE` is the port of a stand-in for GitHub.
 
 ## Tuning
@@ -77,6 +77,6 @@ The window does not use OpenGL or any other graphics card drawing, because those
 - Vanta never works a game's menu itself. Versions 10 and 11 tried that with text recognition, clicked the wrong entries and got stuck, because every menu is different. The user sets the listed values; `tune_watch` reads the settings file while the list is shown and ticks off what the game has saved.
 - Values set by hand are recorded for undo once the file shows them. If the file shows none of them after the second measurement, Vanta says so and does not suggest the same list again.
 - Crimson Desert leaves out of its file every quality level that equals the default, and all of them when a preset such as Ultra is picked. Vanta then writes the levels out one by one in the form the game uses for its own mix (`spell_out`), and keeps the file from before for undo. A level that is unknown is only ever lowered, never raised.
-- While a game restarts for tuning, gaming mode stays as it is (`held` in `monitor`) until the game is found again, at most four minutes.
+- While a game restarts for tuning, gaming mode stays as it is (`held` in `monitor`) until the game is found again, at most four minutes. GOG Galaxy notices only every ten seconds that a game has closed and refuses to start it before that, so the start is repeated until the game runs.
 - `--tune-panel` opens ChatGPT with the question. While it is open, it looks at newly copied text, takes it over if it has the form of an answer, and closes itself.
 - The test `real_tune_files` reads the games on your PC without changing them: `cargo test real_tune -- --ignored --nocapture`. Set `VANTA_EXE` to add program files, separated by `;`.

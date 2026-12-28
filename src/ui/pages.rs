@@ -221,6 +221,7 @@ impl App {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 216.0), Sense::click());
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Open {}", g.name)));
         self.banner(ui, t, g, r);
+        own_mark(ui, &resp);
         if resp.hovered() || resp.has_focus() { ui.painter().rect_stroke(r, t.radius.min(16), Stroke::new(1.8, t.accent), StrokeKind::Inside); }
         let s = self.shelf.of(g);
         let x = r.left() + 26.0;
@@ -359,9 +360,11 @@ impl App {
         for (s, font, col, y) in [(g.name.as_str(), bold(17.0), t.text, -9.0), (detail, FontId::proportional(13.0), t.dim, 11.0)] { line(ui, s, font, col, pos2(x, r.center().y + y), r.right() - 8.0 - x); }
         let mut gone = false;
         resp.context_menu(|ui| if ui.button("Remove from this page").clicked() { gone = true; ui.close(); });
-        if over || resp.has_focus() {
+        own_mark(ui, &resp);
+        let off = Id::unique(("launcher off", &g.id));
+        if over || resp.has_focus() || ui.memory(|m| m.has_focus(off)) {
             let c = Rect::from_center_size(pos2(r.right() - 15.0, r.top() + 15.0), Vec2::splat(22.0));
-            let b = ui.interact(c, Id::unique(("launcher off", &g.id)), Sense::click()).on_hover_text("Remove from this page");
+            let b = ui.interact(c, off, Sense::click()).on_hover_text("Remove from this page");
             b.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove {}", g.name)));
             let hot = b.hovered();
             if hot { ui.painter().circle_filled(c.center(), 10.0, t.line); }
@@ -375,9 +378,10 @@ impl App {
     fn add_launcher(&mut self, ui: &mut Ui, t: &Skin, r: Rect, more: &[(usize, Game)]) {
         let resp = ui.interact(r, Id::unique("add launcher"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Add a launcher"));
+        own_mark(ui, &resp);
         let k = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
         let col = t.dim.lerp_to_gamma(t.text, k);
-        ui.painter().rect_stroke(r, t.radius.min(12), Stroke::new(1.0, t.line.gamma_multiply(0.7).lerp_to_gamma(t.accent, k)), StrokeKind::Inside);
+        ui.painter().rect_stroke(r, t.radius.min(12), Stroke::new(1.0 + 0.8 * k, t.line.gamma_multiply(0.7).lerp_to_gamma(t.accent, k)), StrokeKind::Inside);
         let c = pos2(r.left() + 30.0, r.center().y);
         for v in [vec2(8.0, 0.0), vec2(0.0, 8.0)] { ui.painter().line_segment([c - v, c + v], Stroke::new(2.0, col)); }
         line(ui, "Add launcher", bold(17.0), col, pos2(r.left() + 57.0, r.center().y), r.width() - 65.0);
@@ -453,7 +457,7 @@ impl App {
         let c = &mut self.cfg;
         t.section(ui, "When", "", |ui| {
             h |= toggle(ui, t, &mut c.auto_detect, "Turn on when a game starts", "");
-            h |= toggle(ui, t, &mut c.auto_off, "Turn off when the game closes", "Only if the game or Vanta turned it on, not when you did.");
+            h |= toggle(ui, t, &mut c.auto_off, "Turn off when the game closes", "Also when you turned it on yourself before playing.");
             h |= toggle(ui, t, &mut c.autostart, "Start Vanta with Windows", "Needed for games to be noticed after a restart.");
         });
         t.section(ui, "What changes", "Everything goes back afterwards.", |ui| {
@@ -812,6 +816,7 @@ impl App {
                 let q = Rect::from_min_size(r.min + vec2(i as f32 * (w + gap), 2.0), vec2(w, h));
                 let resp = ui.interact(q, Id::unique(("pic", url)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Use picture: {name}, {from}")));
+                own_mark(ui, &resp);
                 let on = resp.hovered() || resp.has_focus();
                 let s = x.resolution_vec2();
                 let k = (w / s.x).max(h / s.y);

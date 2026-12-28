@@ -52,6 +52,7 @@ impl App {
     pub fn game_page(&mut self, ui: &mut Ui, t: &Skin, d: &Data, g: &Game) {
         if self.stage.game != g.id { self.close_stage(); self.stage.game = g.id.clone(); }
         let here = g.store != "Past";
+        self.sizes.look(ui.ctx(), &d.games);
         let web = self.infos.get(ui.ctx(), g, self.cfg.art_web, &self.cfg.region()).cloned();
         let busy = web.is_none();
         let i = self.merged(g, web.unwrap_or_default());
@@ -121,7 +122,8 @@ impl App {
                 if t.primary(ui, "Add its program file").on_hover_text("If it is installed on this PC, choose its program to play it from here").clicked() { self.choose_file(ui.ctx(), PickFor::Past); }
                 if ui.button("Change artwork").clicked() { self.picker = Some(Picker::new(ui.ctx(), g, Kind::Cover)); }
             }
-            if ui.button("Remove").on_hover_text(if here { "Takes it off the Games page. It stays installed." } else { "Hides it here. Its history stays." }).clicked() { self.remove_game(g); }
+            if here { self.uninstall_button(ui, g); }
+            if ui.button(if here { "Remove from Vanta" } else { "Remove" }).on_hover_text(if here { "Takes it off the Games page. It stays installed." } else { "Hides it here. Its history stays." }).clicked() { self.remove_game(g); }
         }));
     }
 
@@ -135,7 +137,7 @@ impl App {
             if i.average > 0 { stat(ui, t, "Average player", length_text(i.average), t.text); }
             if i.score > 0 { stat(ui, t, if i.metacritic { "Metacritic" } else { "Critics" }, i.score.to_string(), score_color(i.score)); }
             if i.liked > 0 { stat(ui, t, "Players who like it", format!("{}%", i.liked), score_color(i.liked)); }
-            if g.store != "Past" && let Some(b) = self.sizes.of(&g.id) { stat(ui, t, "On this PC", super::storage::size_text(b), t.text); }
+            if g.store != "Past" && let Some(b) = self.sizes.of(&g.id) { stat(ui, t, &match super::storage::drive(g) { d if d.is_empty() => "On this PC".to_string(), d => format!("On this PC, drive {d}") }, super::storage::size_text(b), t.text); }
             let h = self.shelf.history().clone();
             if let Some(r) = h.sessions(g).iter().find_map(|p| report(d, p)).filter(|r| r.fps > 0.0) { stat(ui, t, "FPS last time", format!("{:.0}", r.fps), t.text); }
         });

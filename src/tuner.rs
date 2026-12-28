@@ -284,7 +284,19 @@ impl Core {
         });
         let wait = match self.start_game(&j.game.id, false) { Ok(()) => 180, Err(e) => { self.tuning_set(|t| t.note = format!("The game did not start: {e} Start it yourself.")); 0 } };
         let end = Instant::now() + Duration::from_secs(wait);
-        while Instant::now() < end && running().is_empty() && self.stage() == Stage::Starting { thread::sleep(Duration::from_secs(1)); }
+        // GOG Galaxy looks at its games only every ten seconds. Until it has seen that the game is closed,
+        // it silently refuses to start it again, so it is asked more than once.
+        let (every, mut more) = if self.by_galaxy(&j.game) { (6, 6) } else { (25, 2) };
+        let mut asked = Instant::now();
+        while Instant::now() < end && running().is_empty() && self.stage() == Stage::Starting {
+            thread::sleep(Duration::from_secs(1));
+            if more > 0 && asked.elapsed().as_secs() >= every && running().is_empty() { let _ = self.start_game(&j.game.id, false); (asked, more) = (Instant::now(), more - 1); }
+        }
+        if wait > 0 && running().is_empty() && self.stage() == Stage::Starting {
+            let s = "The game did not open again. Start it yourself, the settings are already changed.";
+            self.tuning_set(|t| t.note = format!("{} {s}", t.note).trim().to_string());
+            self.notify(s.to_string());
+        }
         if how == Restart::Back {
             self.tuning_set(|t| *t = Tuning { rev: t.rev, ..Default::default() });
             self.notify("Your old settings are back".to_string());
@@ -295,6 +307,9 @@ impl Core {
         thread::sleep(Duration::from_secs(if wait > 0 { 25 } else { 0 }));
         if self.stage() == Stage::Again { let k = self.config().key_tune; self.say_on_screen(if k.is_empty() { "Go back to the same place, then measure again in Vanta".to_string() } else { format!("Go back to the same place, then press {k}") }, true); }
         Ok(())
+    }
+    fn by_galaxy(&self, g: &Game) -> bool {
+        self.config().starts.get(&g.id).is_some_and(|s| s.by == crate::config::StartBy::Launcher && s.launcher == "Launcher:goggalaxy")
     }
     /// The tuning key: always the next step, so nobody has to leave the game.
     pub fn tune_key(self: &Arc<Self>) -> Result<(), String> {

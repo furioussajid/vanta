@@ -3839,7 +3839,7 @@ checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 
 [[package]]
 name = "vanta"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",

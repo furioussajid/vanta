@@ -529,7 +529,7 @@ impl Core {
                 if let Ok(mut a) = self.active.try_lock() && let Some(x) = a.as_mut() {
                     x.seen |= play.is_some();
                     // Launched from here but the game never appeared: undo after five minutes.
-                    let done = cfg.auto_off && x.auto && play.is_none() && held.is_none() && (x.seen || x.since.elapsed().as_secs() > 300);
+                    let done = cfg.auto_off && play.is_none() && held.is_none() && (x.seen || x.auto && x.since.elapsed().as_secs() > 300);
                     drop(a);
                     if done { let c = self.clone(); thread::spawn(move || c.leave()); }
                 }

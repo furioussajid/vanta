@@ -1,6 +1,6 @@
 //! How much room the games take: one bar per drive, then every game, largest first.
 use super::{App, Data, Page, art::Kind, look::*, pages::{Lower, line}};
-use crate::{config, history::day_text, library::{self, Game}, win};
+use crate::{config, history::day_text, library::{self, Game, Uninstall}, win};
 use egui::*;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::{Arc, Mutex}, thread};
@@ -25,14 +25,14 @@ fn weigh(p: &Path) -> u64 {
     sum
 }
 fn weigh_game(g: &Game) -> u64 { match library::root(g) { Some(d) => weigh(&d), None => fs::metadata(&g.exe).map_or(0, |m| m.len()) } }
-fn drive(g: &Game) -> String { let p = if g.dir.is_empty() { &g.exe } else { &g.dir }; p.get(..2).filter(|d| d.ends_with(':')).unwrap_or_default().to_uppercase() }
+pub fn drive(g: &Game) -> String { let p = if g.dir.is_empty() { &g.exe } else { &g.dir }; p.get(..2).filter(|d| d.ends_with(':')).unwrap_or_default().to_uppercase() }
 
 /// "82 GB", "4.1 GB" or "350 MB".
 pub fn size_text(b: u64) -> String { let g = b as f64 / (1u64 << 30) as f64; if g >= 1000.0 { format!("{:.1} TB", g / 1024.0) } else if g >= 9.95 { format!("{g:.0} GB") } else if g >= 0.95 { format!("{g:.1} GB") } else { format!("{:.0} MB", (g * 1024.0).max(1.0)) } }
 
 impl Sizes {
     /// Shows what is known at once and weighs again in the background what is old or new.
-    fn look(&mut self, ctx: &Context, games: &[Game]) {
+    pub fn look(&mut self, ctx: &Context, games: &[Game]) {
         if self.asked || games.is_empty() { return; }
         self.asked = true;
         let mut letters: Vec<String> = games.iter().map(drive).filter(|d| !d.is_empty()).collect();
@@ -65,6 +65,26 @@ impl Sizes {
 }
 
 impl App {
+    /// Never deletes anything itself: Steam, the game's own uninstaller or the user does. True when something was pressed.
+    pub fn uninstall_button(&mut self, ui: &mut Ui, g: &Game) -> bool {
+        if self.ask_delete.as_ref() == Some(&g.id) {
+            let yes = ui.button(RichText::new("Yes, uninstall").color(HOT)).clicked();
+            let no = ui.button("Keep").clicked();
+            if yes && let Uninstall::Own(exe, args) = library::uninstall(g) { thread::spawn(move || win::shell_open(&exe, &args, false)); }
+            if yes || no { self.ask_delete = None; }
+            return yes || no;
+        }
+        if !ui.button("Uninstall").on_hover_text(if g.store == "Steam" { "Steam asks first" } else { "Starts the game's own uninstaller" }).clicked() { return false; }
+        let (to, args) = match library::uninstall(g) {
+            Uninstall::Own(..) => { self.ask_delete = Some(g.id.clone()); return true; }
+            Uninstall::Steam(id) => (format!("steam://uninstall/{id}"), String::new()),
+            Uninstall::Folder(f) => { self.say("This game has no uninstaller. Its folder is shown now, so you can delete it yourself."); ("explorer.exe".into(), format!("/select,\"{}\"", f.display())) }
+            Uninstall::List => ("ms-settings:appsfeatures".into(), String::new()),
+        };
+        thread::spawn(move || win::shell_open(&to, &args, false));
+        true
+    }
+
     pub fn storage(&mut self, ui: &mut Ui, t: &Skin, d: &Data) {
         self.sizes.look(ui.ctx(), &d.games);
         let mut all: Vec<(Game, u64)> = d.games.iter().map(|g| (g.clone(), self.sizes.of(&g.id).unwrap_or(0))).collect();
@@ -122,10 +142,12 @@ impl App {
             // Also while one of the buttons inside is marked, or it would vanish from under the marking.
             let inside = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).is_some_and(|f| r.contains(f.rect.center()) && f.rect.height() < r.height());
             let on = resp.hovered() || resp.has_focus() || inside || ui.rect_contains_pointer(r);
+            own_mark(ui, &resp);
             let k = ui.ctx().animate_bool(resp.id, on);
             if on { self.sizes.over = Some(g.id.clone()); }
             let p = ui.painter().clone();
             if k > 0.0 { p.rect_filled(r.expand2(vec2(10.0, 0.0)), t.radius.min(12), t.accent.gamma_multiply(0.07 * k)); }
+            if resp.has_focus() { p.rect_stroke(r.expand2(vec2(10.0, 0.0)), t.radius.min(12), Stroke::new(1.8, t.accent), StrokeKind::Inside); }
             let pic = Rect::from_min_size(r.min + vec2(0.0, 6.0), vec2(36.0, 54.0));
             let x = self.art.get(ui.ctx(), &g, Kind::Cover);
             match &x {
@@ -144,12 +166,8 @@ impl App {
             let mut hit = false;
             if on {
                 ui.new_child(UiBuilder::new().max_rect(buttons.translate(vec2(0.0, -4.0))).layout(Layout::right_to_left(Align::Center))).scope(|ui| {
-                    if ui.button("Uninstall").on_hover_text(if g.store == "Steam" { "Steam asks first" } else { "Opens the list of apps in Windows, where you remove it" }).clicked() {
-                        hit = true;
-                        let to = match g.id.strip_prefix("Steam:") { Some(id) => format!("steam://uninstall/{id}"), None => "ms-settings:appsfeatures".into() };
-                        thread::spawn(move || win::shell_open(&to, "", false));
-                    }
-                    if ui.button("Folder").clicked() {
+                    hit |= self.uninstall_button(ui, &g);
+                    if self.ask_delete.as_ref() != Some(&g.id) && ui.button("Folder").clicked() {
                         hit = true;
                         if let Some(f) = library::root(&g).or_else(|| Path::new(&g.exe).parent().map(PathBuf::from)) { thread::spawn(move || win::shell_open(&f.to_string_lossy(), "", false)); }
                     }

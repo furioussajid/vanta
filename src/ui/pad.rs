@@ -154,17 +154,20 @@ impl App {
         if !self.pad.on { return; }
         let screen = ctx.content_rect();
         if let Some(r) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)) {
-            // Large things light up by themselves.
+            // Tiles, pictures and switches light up by themselves. A second outline around theirs looks broken.
+            let own = ctx.data(|d| d.get_temp::<Id>(Id::unique("own mark"))) == Some(r.id);
             let r = r.rect;
             let area = if self.page == Page::Play { screen } else { screen.with_min_y(112.0) };
-            if r.height() < 80.0 { ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("pad ring"))).with_clip_rect(area).rect_stroke(r.expand(4.0), t.radius.min(10), Stroke::new(2.0, t.accent), StrokeKind::Outside); }
+            // One outline, right on the edge of a button and a little away from small things like links.
+            let (r, rad) = if r.height() < 24.0 { (r.expand(4.0), 7) } else if r.width() < 30.0 { (r, 13) } else { (r, 10) };
+            if !own && r.height() < 80.0 { ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("pad ring"))).with_clip_rect(area).rect_stroke(r, t.radius.min(rad), Stroke::new(2.0, t.accent), StrokeKind::Inside); }
         }
         let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("pad help")));
         let all = [("A", "Choose"), ("B", "Back"), ("LB RB", "Pages"), ("LT RT", "Sections"), ("Y", "Gaming mode")];
         let gal: Vec<_> = all.iter().map(|(k, w)| (p.layout_no_wrap(k.to_string(), bold(14.0), t.accent), p.layout_no_wrap(w.to_string(), FontId::proportional(13.5), t.dim))).collect();
         let wide: f32 = gal.iter().map(|(a, b)| a.size().x + b.size().x + 26.0).sum::<f32>() - 18.0;
         let c = pos2(screen.center().x, screen.bottom() - 22.0);
-        p.rect_filled(Rect::from_center_size(c, vec2(wide + 32.0, 32.0)), t.radius.min(16), t.bg.gamma_multiply(0.94));
+        p.rect_filled(Rect::from_center_size(c, vec2(wide + 32.0, 32.0)), t.radius.min(16), t.bg);
         let mut x = c.x - wide / 2.0;
         for (a, b) in gal {
             let (aw, bw) = (a.size().x, b.size().x);

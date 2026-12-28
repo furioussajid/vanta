@@ -232,6 +232,37 @@ pub fn plan(g: &Game, s: &Start, launchers: &[Game], galaxy: Option<&str>) -> Re
     }
 }
 
+/// How a game is taken off this PC.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Uninstall { Steam(String), Own(String, String), /// Nothing knows how to remove it, so its folder is shown.
+    Folder(PathBuf), List }
+
+/// The uninstaller that Windows lists for exactly this folder. A name alone is not enough: there may be a second copy elsewhere.
+pub fn uninstall(g: &Game) -> Uninstall {
+    if let Some(id) = g.id.strip_prefix("Steam:") { return Uninstall::Steam(id.into()); }
+    let root = root(g);
+    if let Some(r) = &root {
+        for key in [r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"] {
+            for sub in win::reg_subkeys(key) {
+                let k = format!(r"{key}\{sub}");
+                if !win::reg_string(true, &k, "InstallLocation").is_some_and(|l| same_folder(&l, r)) { continue; }
+                if let Some((exe, args)) = win::reg_string(true, &k, "UninstallString").and_then(|c| command(&c)) && (Path::new(&exe).is_file() || exe.to_lowercase().starts_with("msiexec")) { return Uninstall::Own(exe, args); }
+            }
+        }
+    }
+    match root { Some(r) if g.store == "Manual" => Uninstall::Folder(r), _ => Uninstall::List }
+}
+fn same_folder(a: &str, b: &Path) -> bool {
+    let flat = |s: &str| s.trim().trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    !flat(a).is_empty() && flat(a) == flat(&b.to_string_lossy())
+}
+/// Splits a command line into the program and what follows. The path is not always in quotes.
+fn command(c: &str) -> Option<(String, String)> {
+    let c = c.trim();
+    let (exe, args) = match c.strip_prefix('"') { Some(r) => r.split_once('"')?, None => c.split_at(c.to_ascii_lowercase().find(".exe")? + 4) };
+    Some((exe.into(), args.trim().into()))
+}
+
 pub fn scan(cfg: &Config) -> Vec<Game> {
     let mut out = vec![];
     steam(&mut out);
@@ -276,7 +307,7 @@ mod tests {
     #[test]
     fn the_whole_game_folder_is_found() {
         let f = |p: &str| root(&game("Manual", p, "x".into(), p.into(), p.into())).map(|p| p.to_string_lossy().into_owned());
-        for (p, r) in [(r"Q:\games prime\Crimson\bin64\C.exe", Some(r"Q:\games prime\Crimson")), (r"Q:\Games\Palworld\Pal\Binaries\Win64\P.exe", Some(r"Q:\Games\Palworld")), (r"Q:\Games\celeste.exe", None), (r"Q:\a.exe", None),
+        for (p, r) in [(r"Q:\Games\Desert\bin64\C.exe", Some(r"Q:\Games\Desert")), (r"Q:\Games\Palworld\Pal\Binaries\Win64\P.exe", Some(r"Q:\Games\Palworld")), (r"Q:\Games\celeste.exe", None), (r"Q:\a.exe", None),
             (r"Q:\Games\Pal\Binaries\Win64\P.exe", Some(r"Q:\Games\Pal"))] { assert_eq!(f(p).as_deref(), r, "{p}"); }
     }
     #[test]
@@ -314,6 +345,20 @@ mod tests {
         let g = [game("Epic", "a", "A".into(), r"E:\Games\Fort".into(), String::new())];
         assert!(find(&g, r"e:\games\fort\bin\x.exe").is_some());
         assert!(find(&g, r"E:\Games\Fortnite\x.exe").is_none());
+    }
+    #[test]
+    fn uninstallers_belong_to_the_folder() {
+        assert!(same_folder("E:/Games/Some Game\\", Path::new(r"e:\games\some game")));
+        assert!(!same_folder(r"H:\Other\Some Game\", Path::new(r"E:\Games\Some Game")));
+        assert!(!same_folder("", Path::new("")));
+        let c = |s| command(s).unwrap();
+        assert_eq!(c(r#""E:\A b\unins000.exe""#), (r"E:\A b\unins000.exe".into(), String::new()));
+        assert_eq!(c(r"C:\A b\un.exe /currentuser"), (r"C:\A b\un.exe".into(), "/currentuser".into()));
+        assert_eq!(c("MsiExec.exe /X{1}"), ("MsiExec.exe".into(), "/X{1}".into()));
+        assert_eq!(command("nothing"), None);
+        // Nothing for a folder that does not exist: Windows' own list then.
+        assert_eq!(uninstall(&game("Manual", r"Q:\x.exe", "x".into(), r"Q:\x.exe".into(), r"Q:\x.exe".into())), Uninstall::List);
+        assert_eq!(uninstall(&game("Steam", "7", "x".into(), String::new(), String::new())), Uninstall::Steam("7".into()));
     }
     #[test]
     fn anti_cheat_names() {

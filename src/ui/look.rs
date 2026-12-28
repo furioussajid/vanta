@@ -105,7 +105,11 @@ impl Skin {
     pub fn dim(&self, ui: &mut Ui, s: impl Into<String>) { ui.add(Label::new(RichText::new(s).color(self.dim).size(13.5)).wrap()); }
     pub fn title(&self, ui: &mut Ui, s: &str) { ui.label(RichText::new(s).font(bold(21.0))); }
     pub fn primary(&self, ui: &mut Ui, s: &str) -> Response {
-        ui.add(Button::new(RichText::new(s).font(bold(18.0)).color(self.on_accent())).fill(self.accent).stroke(Stroke::NONE))
+        let r = ui.add(Button::new(RichText::new(s).font(bold(18.0)).color(self.on_accent())).fill(self.accent).stroke(Stroke::NONE));
+        // An outline in the accent colour would not show on it.
+        own_mark(ui, &r);
+        if r.has_focus() { ui.painter().rect_stroke(r.rect, self.radius.min(10), Stroke::new(2.0, self.text), StrokeKind::Outside); }
+        r
     }
     pub fn on_accent(&self) -> Color32 { let c = self.accent; if c.r() as u32 * 3 + c.g() as u32 * 6 + c.b() as u32 > 1200 { Color32::from_rgb(8, 14, 24) } else { Color32::WHITE } }
 }
@@ -172,6 +176,9 @@ pub fn cell(ui: &mut Ui, w: f32, text: impl Into<WidgetText>) -> Response {
     ui.allocate_ui_with_layout(vec2(w, 26.0), Layout::left_to_right(Align::Center), |ui| { ui.set_min_width(w); ui.add(Label::new(text).truncate()) }).inner
 }
 
+/// For things that show by themselves that they are chosen, so the controller adds no second outline.
+pub fn own_mark(ui: &Ui, r: &Response) { if r.has_focus() { ui.data_mut(|d| d.insert_temp(Id::unique("own mark"), r.id)); } }
+
 /// One raised tile in a row of equal tiles.
 pub fn tile(ui: &mut Ui, t: &Skin, w: f32, add: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| { ui.set_max_width(w); Frame::new().fill(t.card).corner_radius(t.radius).inner_margin(12).show(ui, |ui| { ui.set_width(w - 24.0); add(ui) }) });
@@ -181,6 +188,7 @@ pub fn tile(ui: &mut Ui, t: &Skin, w: f32, add: impl FnOnce(&mut Ui)) {
 pub fn panel(ui: &mut Ui, t: &Skin, r: Rect, title: &str, detail: &str, pic: f32) -> Response {
     let resp = ui.interact(r, Id::unique(("panel", r.left() as i32)), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, title));
+    own_mark(ui, &resp);
     let k = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
     let r = if resp.is_pointer_button_down_on() { r.shrink(2.0) } else { r };
     let p = ui.painter();
@@ -207,9 +215,10 @@ pub fn switch(ui: &mut Ui, t: &Skin, on: &mut bool, label: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(42.0, 22.0), Sense::click());
     if resp.clicked() { *on = !*on; }
     resp.widget_info(|| WidgetInfo::selected(Role::Switch, true, *on, label));
+    own_mark(ui, &resp);
     let k = ui.ctx().animate_bool(resp.id, *on);
     let (p, rad) = (ui.painter(), if t.radius == 0 { 0 } else { 11 });
-    p.rect(r, rad, t.line.lerp_to_gamma(t.accent, k), Stroke::new(if resp.has_focus() || resp.hovered() { 1.5 } else { 0.0 }, t.text), StrokeKind::Outside);
+    p.rect(r, rad, t.line.lerp_to_gamma(t.accent, k), Stroke::new(if resp.has_focus() { 2.0 } else if resp.hovered() { 1.5 } else { 0.0 }, t.text), StrokeKind::Outside);
     let c = pos2(egui::lerp(r.left() + 11.0..=r.right() - 11.0, k), r.center().y);
     let col = if *on { t.on_accent() } else { t.text };
     if t.radius == 0 { p.rect_filled(Rect::from_center_size(c, vec2(14.0, 14.0)), 0, col); } else { p.circle_filled(c, 8.0, col); }

@@ -11,7 +11,7 @@ It waits in the tray and uses next to nothing while it does: about 3 MB of memor
 - **Gaming mode.** Closes the apps you choose, pauses Windows services you choose, switches to the high performance power plan and tunes the network. When you stop, it reopens the apps and restores every setting, even after a crash.
 - **Your games together.** Finds games from Steam, Epic, GOG Galaxy and others, and takes any game you add by hand. Artwork is fetched for you.
 - **A page for every game.** Description, pictures, trailers, critic score, average play time, price and your own play time.
-- **Storage.** See how much room every game takes on each drive.
+- **Storage.** See how much room every game takes on each drive, and uninstall what you no longer play.
 - **Controller.** Move through Vanta with an Xbox controller and feel a short vibration when gaming mode turns on or a replay is saved.
 - **Play time history.** Adds up hours from Steam, GOG Galaxy, Epic (after you sign in there) and Vanta itself.
 - **Overlay.** FPS, 1 % low, processor and graphics load, temperatures, input delay and ping. Three styles, any corner.
