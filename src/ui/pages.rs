@@ -10,7 +10,7 @@ fn time(s: f32) -> String { let s = s as u32; if s >= 3600 { format!("{} h {} mi
 impl App {
     pub fn page(&mut self, ui: &mut Ui, t: &Skin, d: &Data) {
         match self.page {
-            Page::Play => {}, Page::Mode => self.mode(ui, t), Page::Library => self.library(ui, t, d), Page::Past => self.past(ui, t, d), Page::Live => self.live(ui, t, d), Page::Tune => self.tune_page(ui, t, d), Page::Boost => self.boost(ui, t, d), Page::Overlay => self.overlay(ui, t, d),
+            Page::Play => {}, Page::Mode => self.mode(ui, t), Page::Library => self.library(ui, t, d), Page::Past => self.past(ui, t, d), Page::Storage => self.storage(ui, t, d), Page::Live => self.live(ui, t, d), Page::Tune => self.tune_page(ui, t, d), Page::Boost => self.boost(ui, t, d), Page::Overlay => self.overlay(ui, t, d),
             Page::Benchmark => self.benchmark(ui, t, d), Page::Reports => self.reports(ui, t, d), Page::Network => self.network(ui, t, d), Page::Replays => self.replays(ui, t, d),
             Page::Phone => self.phone(ui, t, d), Page::Help => self.help(ui, t, d), Page::General => self.general(ui, t, d), Page::Account => self.account_page(ui, t), Page::SetLook => self.look_settings(ui, t),
             Page::SetMode => {
@@ -93,7 +93,7 @@ impl App {
         self.changed(true);
     }
     fn all_launchers(&self) -> Vec<Game> { self.launchers.iter().cloned().chain(self.cfg.own_launchers.iter().map(crate::library::own_launcher)).collect() }
-    pub fn play_game(&mut self, id: &str) { self.fx.ignite(self.cfg.level()); self.options = None; self.open = None; self.page = Page::Play; self.cmd(Cmd::Launch { id: id.into() }); }
+    pub fn play_game(&mut self, id: &str) { self.fx.ignite(self.cfg.level(), self.cfg.buzz()); self.options = None; self.open = None; self.page = Page::Play; self.cmd(Cmd::Launch { id: id.into() }); }
     pub fn remove_game(&mut self, g: &Game) {
         self.cfg.removed_games.push(Removed { id: g.id.clone(), name: g.name.clone() });
         self.options = None;
@@ -881,7 +881,26 @@ impl App {
                 if ui.button("Cancel").clicked() { self.ask_reset = false; }
             } else if ui.button("Reset settings").on_hover_text("Keeps your games, chosen apps, phone code and AI key").clicked() { self.ask_reset = true; }
         }));
-        t.section(ui, "Vanta", concat!("Version ", env!("CARGO_PKG_VERSION")), |ui| {
+        t.section(ui, "Updates", concat!("This is version ", env!("CARGO_PKG_VERSION_MAJOR"), "."), |ui| {
+            let u = &d.live.update;
+            if let Some(k) = u.progress {
+                ui.label(if u.note.is_empty() { format!("Downloading Vanta {}, {:.0}%", u.version, k * 100.0) } else { u.note.clone() });
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 6.0), Sense::hover());
+                ui.painter().rect_filled(r, 3, t.line);
+                ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * k, r.height())), 3, t.accent);
+                return;
+            }
+            if u.version > 0 { ui.label(RichText::new(format!("Vanta {} is ready", u.version)).font(bold(18.0))); }
+            if !u.note.is_empty() { t.dim(ui, u.note.as_str()); }
+            ui.horizontal(|ui| {
+                if u.version > 0 {
+                    if t.primary(ui, "Update now").on_hover_text(format!("{} MB. Vanta closes and opens again by itself. Your settings stay.", u.mb)).clicked() { self.cmd(Cmd::Update); }
+                    if ui.button("What is new").clicked() { std::thread::spawn(|| win::shell_open(crate::update::PAGE, "", false)); }
+                } else if ui.button("Look for updates").clicked() { self.cmd(Cmd::UpdateCheck); }
+            });
+            if toggle(ui, t, &mut self.cfg.updates, "Look once a day", "Asks GitHub for the newest version number. Nothing about you is sent.") { self.changed(true); }
+        });
+        t.section(ui, "Vanta", "", |ui| {
             if crate::install::here() { t.dim(ui, "Installed on this PC. Remove it in Windows Settings, Apps."); }
             else if t.primary(ui, "Install on this PC").on_hover_text("Adds Vanta to the Start menu. It closes and opens again.").clicked() { super::spawn_self("--install"); }
             if ui.button("Quit Vanta completely").clicked() { let _ = self.tx.send(super::Post::Cmd(Cmd::Quit)); }
@@ -984,6 +1003,12 @@ impl App {
             if ui.button("Use the standard keys").clicked() { let c = Config::default(); (self.cfg.key_overlay, self.cfg.key_replay, self.cfg.key_help, self.cfg.key_bench, self.cfg.key_tune) = (c.key_overlay, c.key_replay, c.key_help, c.key_bench, c.key_tune); h = true; }
             t.dim(ui, "Use Ctrl, Alt or Shift with a letter, a number or F1 to F12. If another program holds a standard key, Vanta moves to a free one by itself.");
         });
+        t.section(ui, "Controller", "Xbox controllers and others that Windows treats as one.", |ui| {
+            h |= toggle(ui, t, &mut self.cfg.pad, "Use Vanta with a controller", "Only while Vanta's window is in front, so it never gets in the way of a game.");
+            if !self.cfg.pad { return; }
+            if choice(ui, "Vibration", &mut self.cfg.rumble, &[(0.0, "Off"), (0.4, "Soft"), (0.7, "Normal"), (1.0, "Strong")]) { h = true; crate::pad::buzz(crate::pad::Buzz::On, self.cfg.rumble); }
+            t.dim(ui, "You feel it when gaming mode turns on or off, when a replay is saved, and as small ticks while you move around in Vanta.");
+        });
         self.changed(h);
     }
     fn key_mut(&mut self, i: usize) -> &mut String { let c = &mut self.cfg; match i { 0 => &mut c.key_overlay, 1 => &mut c.key_replay, 2 => &mut c.key_help, 3 => &mut c.key_bench, _ => &mut c.key_tune } }
@@ -1028,7 +1053,7 @@ fn badge(ui: &Ui, t: &Skin, at: Pos2, s: &str) {
 }
 fn short(s: &str, n: usize) -> String { if s.chars().count() <= n { s.into() } else { s.chars().take(n - 1).collect::<String>().trim_end().to_string() + "…" } }
 /// "Yesterday" inside a sentence.
-trait Lower { fn to_lowercase_first(&self) -> String; }
+pub trait Lower { fn to_lowercase_first(&self) -> String; }
 impl Lower for String { fn to_lowercase_first(&self) -> String { if self.starts_with(['T', 'Y', 'N']) { self.to_lowercase() } else { self.clone() } } }
 pub fn line(ui: &Ui, s: &str, font: FontId, col: Color32, at: Pos2, room: f32) {
     let mut job = text::LayoutJob::simple(s.into(), font, col, room);

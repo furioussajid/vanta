@@ -1,5 +1,5 @@
 //! Tuning a game from start to end: measure, plan, close and change, start again, measure again.
-use crate::{assistant, config::AntiCheat, core::{Cmd, Core, encode, spawn_self}, history, library::{self, Game, same_game}, sensors, state::Live, tune::{self, RECONSTRUCTION, Change, Edit, Kind, Ladder, Need, Profile, Record, Shot, Tip}, win};
+use crate::{assistant, config::AntiCheat, core::{Core, encode, spawn_self}, history, library::{self, Game, same_game}, sensors, state::Live, tune::{self, RECONSTRUCTION, Change, Edit, Kind, Ladder, Need, Profile, Record, Shot, Tip}, win};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, sync::{Arc, atomic::Ordering::Relaxed}, thread, time::{Duration, Instant}};
@@ -255,6 +255,7 @@ impl Core {
         // Games write their settings as the last thing they do.
         thread::sleep(Duration::from_secs(3));
         if self.stage() != Stage::Closing { return Ok(()); }
+        let mut count = 0;
         let done = (|| {
             match how { Restart::Plain => return Ok(()), Restart::Back => return tune::undo(&j.game.id).map(|_| ()), Restart::Apply => {} }
             let p = self.own_profile(&j).ok_or("The game's settings file could not be read.")?;
@@ -269,11 +270,19 @@ impl Core {
             (r.when, r.game, r.file, r.ai, r.target, r.after) = (history::now(), j.game.name.clone(), p.doc.path.to_string_lossy().into(), ai, target, None);
             // Noted first: whatever happens to the file, the old values are known.
             tune::keep(&j.game.id, Some(r))?;
+            count = edits.iter().filter(|e| !e.key.starts_with('<')).count();
             tune::write(&j.game.id, &p.doc.path, &edits).inspect_err(|_| { let _ = tune::keep(&j.game.id, old); })
         })();
         if let Err(e) = done { self.tuning_failed(e); return Ok(()); }
-        self.tuning_set(|t| { t.stage = Stage::Starting; t.rev += 1; });
-        let wait = match self.launch(j.game.id.clone()) { Ok(()) => 180, Err(e) => { self.tuning_set(|t| t.note = format!("The game did not start: {e} Start it yourself.")); 0 } };
+        self.tuning_set(|t| {
+            (t.stage, t.rev) = (Stage::Starting, t.rev + 1);
+            if how == Restart::Apply {
+                let left: Vec<_> = t.changes.iter().filter(|c| c.edits.is_empty()).map(|c| if c.menu.is_empty() { c.name.clone() } else { c.menu.clone() }).collect();
+                t.note = format!("{count} {} written to the game's file.", if count == 1 { "setting" } else { "settings" });
+                if !left.is_empty() { t.note += &format!(" Set this one yourself: {}.", left.join(", ")); }
+            }
+        });
+        let wait = match self.start_game(&j.game.id, false) { Ok(()) => 180, Err(e) => { self.tuning_set(|t| t.note = format!("The game did not start: {e} Start it yourself.")); 0 } };
         let end = Instant::now() + Duration::from_secs(wait);
         while Instant::now() < end && running().is_empty() && self.stage() == Stage::Starting { thread::sleep(Duration::from_secs(1)); }
         if how == Restart::Back {
@@ -410,7 +419,6 @@ impl Core {
         Ok(())
     }
     pub fn tune_chat(&self) -> Result<(), String> { if self.job.lock().unwrap().is_none() { return Err("Measure the game first.".into()); } spawn_self("--tune-panel"); Ok(()) }
-    fn launch(self: &Arc<Self>, id: String) -> Result<(), String> { self.exec(Cmd::Launch { id }) }
 }
 
 /// How it stands when there is nothing left to change.

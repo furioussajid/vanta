@@ -1,5 +1,5 @@
 //! Live values shared by the overlay, the window and the phone page.
-use crate::{network::Net, sensors::Hw, tuner::Tuning};
+use crate::{network::Net, sensors::Hw, tuner::Tuning, update::Update};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -32,4 +32,5 @@ pub struct Live {
     pub reports_rev: u32,
     pub clips_rev: u32,
     pub tune: Tuning,
+    pub update: Update,
 }

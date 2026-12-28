@@ -57,6 +57,13 @@ The window does not use OpenGL or any other graphics card drawing, because those
 
 `VANTA_FRONT` names a file with a process number and a frame time in milliseconds. Together with `VANTA_SNAP` and `VANTA_DATA` it stands in for a game in front, so tuning can be tested without one.
 
+## Updates, controller and storage
+
+- `src/update.rs` asks GitHub for the latest release once a day. It takes only `VantaSetup.exe` from this repository, and only if its size and SHA-256 match what GitHub lists. A release must therefore be tagged `v<number>` with that number equal to the major version in `Cargo.toml`.
+- `src/pad.rs` reads controllers through XInput and plays vibrations. `src/ui/pad.rs` turns buttons into steps and moves egui's focus to the nearest widget. It reads the controller only while the window is in front.
+- `src/ui/storage.rs` adds up the files in each game's folder in the background and remembers the result for six hours in `sizes.json`.
+- In hidden tests, `<VANTA_SNAP>.pad` holds the pressed buttons as a number, `<VANTA_SNAP>.buzz` lists the vibrations, and `VANTA_UPDATE` is the port of a stand-in for GitHub.
+
 ## Tuning
 
 - `src/tune.rs` holds everything that can be tested without a game: reading and writing settings files, the list of allowed values per setting (a "ladder"), the choice of settings, records and undo.
@@ -69,6 +76,7 @@ The window does not use OpenGL or any other graphics card drawing, because those
 - When the game is too slow, neither the rules nor an AI answer may raise a setting. Advice for unknown games says "or lower", because Vanta cannot see the present values. A second measurement that is more than 4 % slower ends in "got slower", with a button that restores the old file and restarts the game.
 - Vanta never works a game's menu itself. Versions 10 and 11 tried that with text recognition, clicked the wrong entries and got stuck, because every menu is different. The user sets the listed values; `tune_watch` reads the settings file while the list is shown and ticks off what the game has saved.
 - Values set by hand are recorded for undo once the file shows them. If the file shows none of them after the second measurement, Vanta says so and does not suggest the same list again.
-- Crimson Desert leaves out of its file every quality level that equals the default. Such a setting counts as unknown and is not raised or lowered through the file.
+- Crimson Desert leaves out of its file every quality level that equals the default, and all of them when a preset such as Ultra is picked. Vanta then writes the levels out one by one in the form the game uses for its own mix (`spell_out`), and keeps the file from before for undo. A level that is unknown is only ever lowered, never raised.
+- While a game restarts for tuning, gaming mode stays as it is (`held` in `monitor`) until the game is found again, at most four minutes.
 - `--tune-panel` opens ChatGPT with the question. While it is open, it looks at newly copied text, takes it over if it has the form of an answer, and closes itself.
 - The test `real_tune_files` reads the games on your PC without changing them: `cargo test real_tune -- --ignored --nocapture`. Set `VANTA_EXE` to add program files, separated by `;`.

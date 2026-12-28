@@ -103,7 +103,12 @@ pub fn open_vanta(arg: Option<&str>) -> Result<(), String> {
 }
 
 /// `VantaSetup.exe --quiet`: no window, and everything stays as it was chosen before.
-pub fn quietly() -> Result<(), String> { install(Config::load().autostart, false, &|_, _| {}) }
+/// `show`: the update was started from the window, so the window comes back.
+pub fn quietly(show: bool) -> Result<(), String> {
+    install(Config::load().autostart, false, &|_, _| {})?;
+    if show { std::thread::sleep(std::time::Duration::from_secs(2)); open_vanta(Some("--ui"))?; }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

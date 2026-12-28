@@ -11,6 +11,8 @@ It waits in the tray and uses next to nothing while it does: about 3 MB of memor
 - **Gaming mode.** Closes the apps you choose, pauses Windows services you choose, switches to the high performance power plan and tunes the network. When you stop, it reopens the apps and restores every setting, even after a crash.
 - **Your games together.** Finds games from Steam, Epic, GOG Galaxy and others, and takes any game you add by hand. Artwork is fetched for you.
 - **A page for every game.** Description, pictures, trailers, critic score, average play time, price and your own play time.
+- **Storage.** See how much room every game takes on each drive.
+- **Controller.** Move through Vanta with an Xbox controller and feel a short vibration when gaming mode turns on or a replay is saved.
 - **Play time history.** Adds up hours from Steam, GOG Galaxy, Epic (after you sign in there) and Vanta itself.
 - **Overlay.** FPS, 1 % low, processor and graphics load, temperatures, input delay and ping. Three styles, any corner.
 - **Benchmarks and reports.** Records each session and tells you what holds your FPS back.
@@ -47,7 +49,7 @@ You need 64-bit Windows 10 or 11.
 
 Windows may show "Windows protected your PC", because Vanta is not signed with a paid certificate. Choose **More info**, then **Run anyway**, if you trust the download.
 
-To update, open the newer `VantaSetup.exe`. Your settings stay. `VantaSetup.exe --quiet` does it without a window.
+When a newer version is out, an **Update** button appears at the top of Vanta. It downloads the installer from this page, checks it and installs it. Version 12 and older cannot do this yet: open the newer `VantaSetup.exe` once. Your settings stay. `VantaSetup.exe --quiet` does it without a window.
 
 To remove Vanta, open Windows Settings, Apps. Settings, reports and clips are kept in `%APPDATA%\Vanta` and `Videos\Vanta`; delete those folders if you do not want them.
 
@@ -86,7 +88,7 @@ The one-time setup adds a small helper that uses about 5 MB. Vanta takes about 1
 
 ## Privacy
 
-Settings, reports and clips stay on your PC. Vanta has no ads and no usage tracking. It contacts game stores and Wikipedia for artwork and facts, and an AI service only when you ask something. Tune with AI sends the game's name, its graphics settings, your FPS and the names of your graphics card and processor to Google, and looks up guides on Steam. If you create an account, your user name, e-mail, play times and a copy of your settings are kept in Google Firebase, readable only by you and the project's owner. You can delete the account in Vanta.
+Settings, reports and clips stay on your PC. Vanta has no ads and no usage tracking. It asks GitHub once a day for the newest version number, which you can turn off. It contacts game stores and Wikipedia for artwork and facts, and an AI service only when you ask something. Tune with AI sends the game's name, its graphics settings, your FPS and the names of your graphics card and processor to Google, and looks up guides on Steam. If you create an account, your user name, e-mail, play times and a copy of your settings are kept in Google Firebase, readable only by you and the project's owner. You can delete the account in Vanta.
 
 ## Build it yourself
 

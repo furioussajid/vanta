@@ -93,12 +93,43 @@ impl Doc {
         match self.find(group, key) { Some(r) => { self.text.replace_range(r, v); true } None => self.insert(group, key, v) }
     }
     /// Crimson Desert leaves out every quality level that equals its default, so a missing one is added.
+    /// The preset the whole file stands for: "Ultra", or "Default" when each value counts.
+    fn preset(&self) -> Option<&str> {
+        let i = self.text.find("<EngineOption ")?;
+        let tag = &self.text[i..i + self.text[i..].find('>')?];
+        tag.split_once("::")?.1.split_once(".engineoption\"").map(|x| x.0)
+    }
+    /// With a preset such as Ultra the game leaves out all quality levels. This writes them out one by one,
+    /// in the form the game itself uses for its own mix of values, so that each can be changed.
+    fn spell_out(&mut self, keys: &[(String, String)]) -> bool {
+        const END: &str = "</EngineOptionResolution>";
+        if self.text.contains("<EngineOptionGraphics ") { return false; }
+        let Some(level) = self.preset().map(String::from) else { return false };
+        let named = NAMED.contains(&level.as_str());
+        if !named && level != "Default" || self.text.matches(END).count() != 1 { return false; }
+        let nl = if self.text.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut s = format!("{nl}\t\t<EngineOptionGraphics Name=\"_graphicsOption\" Template=\"/OS_M_Windows::Default.engineoptiongraphics\">");
+        if named { for (group, key) in keys { s += &format!("{nl}\t\t\t{}", line(group, key, &level)); } }
+        s += &format!("{nl}\t\t</EngineOptionGraphics>");
+        let at = self.text.find(END).unwrap() + END.len();
+        self.text.insert_str(at, &s);
+        if named { self.text = self.text.replacen(&format!("::{level}.engineoption\""), "::Default.engineoption\"", 1); }
+        true
+    }
+    /// Takes a line out again that was not there before.
+    fn drop_line(&mut self, key: &str) -> bool {
+        let Some(i) = self.text.find(&format!(" Name=\"{key}\"")).filter(|_| key.ends_with("LevelSelect")) else { return false };
+        let from = self.text[..i].rfind('\n').unwrap_or(i);
+        let Some(end) = self.text[i..].find("/>").map(|n| i + n + 2).filter(|&e| !self.text[i..e].contains('\n')) else { return false };
+        self.text.replace_range(from..end, "");
+        true
+    }
     fn insert(&mut self, group: &str, key: &str, v: &str) -> bool {
         let Some(attr) = group.strip_prefix('@').filter(|_| key.ends_with("LevelSelect") && !self.text.contains(&format!("Name=\"{key}\""))) else { return false };
         let Some(i) = self.text.find("<EngineOptionGraphics ") else { return false };
         let Some(end) = self.text[i..].find('>').map(|n| i + n).filter(|&e| !self.text[..e].ends_with('/')) else { return false };
-        let kind = if attr == "_value" { "OptionStringVector" } else { "EnumSelectQualityLevel" };
-        self.text.insert_str(end + 1, &format!("\n\t\t\t<{kind} Name=\"{key}\" {attr}=\"{v}\"/>"));
+        debug_assert!(!attr.is_empty());
+        self.text.insert_str(end + 1, &format!("\n\t\t\t{}", line(group, key, v)));
         true
     }
 }
@@ -303,17 +334,22 @@ pub const RECONSTRUCTION: &str = "_enableRayReconstruction";
 /// Crimson Desert writes every quality level by name. The names are the ones in its own program file.
 /// The costs follow Hardware Unboxed's test, in which few settings but the lighting matter.
 /// `old` is an RTX 20 or 30 card, on which DLSS 4.5 takes far more time than 4.0.
+const NAMED: [&str; 7] = ["Minimum", "Low", "Medium", "High", "Ultra", "Cinematic", "Maximum"];
+fn line(group: &str, key: &str, v: &str) -> String { let attr = group.trim_start_matches('@'); format!("<{} Name=\"{key}\" {attr}=\"{v}\"/>", if attr == "_value" { "OptionStringVector" } else { "EnumSelectQualityLevel" }) }
+
 fn crimson(doc: Doc, old: bool) -> Profile {
     use Kind::*;
     let mut l = vec![];
-    let names = ["Minimum", "Low", "Medium", "High", "Ultra", "Cinematic", "Maximum"];
+    let names = NAMED;
+    // With a preset, everything the file does not name stands at that preset.
+    let preset = doc.preset().and_then(|p| names.iter().position(|n| *n == p));
     for (k, a, name, kind) in [("_textureQualityLevelSelect", "@_select", "Textures", Textures), ("_lightingQualityLevelSelect", "@_select", "Lighting", Light), ("_shadowQualityLevelSelect", "@_select", "Shadows", Shadows),
         ("_reflectionQualityLevelSelect", "@_select", "Reflections", Reflections), ("_volumetricFogQualityLevelSelect", "@_select", "Volumetric fog", Fog), ("_foliageDensityLevelSelect", "@_select", "Foliage", Plants), ("_modelQualityLevelSelect", "@_select", "Models", Distance),
         ("_waterQualityLevelSelect", "@_select", "Water", Water), ("_effectQualityLevelSelect", "@_select", "Effects", Effects), ("_simulationQualityLevelSelect", "@_select", "Simulation", Effects), ("_postProcessingQualityLevelSelect", "@_value", "Post effects", Post)] {
         // The very top is offered only where it is already in use, as a way down.
         let top = if doc.get(a, k) == Some("Maximum") { 7 } else { 6 };
         let steps: Vec<Step> = names[..top].iter().map(|n| step(n, &[(a, k, n)])).collect();
-        let new = Ladder::new(&doc, k, name, kind, 2, steps.clone()).or_else(|| doc.get(a, k).is_none().then(|| Ladder { id: k.into(), name: name.into(), kind, steps, at: 3, floor: 2, cost: vec![], sure: false, menu: "" }));
+        let new = Ladder::new(&doc, k, name, kind, 2, steps.clone()).or_else(|| doc.get(a, k).is_none().then(|| Ladder { id: k.into(), name: name.into(), kind, steps, at: preset.unwrap_or(3).min(top - 1), floor: 2.min(preset.unwrap_or(3)), cost: vec![], sure: preset.is_some(), menu: "" }));
         let (label, cost) = match name {
             "Textures" => ("Graphics > Texture Quality", [0.0; 7]), "Lighting" => ("Graphics > Lighting Quality", [0.0, 0.015, 0.015, 0.015, 0.015, 0.087, 0.36]), "Shadows" => ("Graphics > Shadow Quality", [0.0, 0.015, 0.015, 0.015, 0.015, 0.02, 0.02]),
             "Reflections" => ("Graphics > Reflection Quality", [0.005; 7]), "Volumetric fog" => ("Graphics > Volumetric Fog Quality", [0.0, 0.015, 0.015, 0.015, 0.01, 0.01, 0.02]), "Foliage" => ("Graphics > Foliage Density", [0.01; 7]), "Models" => ("Graphics > Model Quality", [0.0, 0.016, 0.016, 0.016, 0.016, 0.038, 0.04]),
@@ -325,7 +361,7 @@ fn crimson(doc: Doc, old: bool) -> Profile {
     let sharp = [("Performance", "50%"), ("Balanced", "59%"), ("Quality", "67%"), ("Full resolution", "AA")];
     let up = Ladder::new(&doc, "_upscaleResolution", "Upscaling", Upscale, 0, sharp.iter().filter(|s| listed(s.1)).map(|(n, v)| step(n, &[("@_select", "_upscaleResolution", v)])).collect());
     let menu_upscaler = up.is_none();
-    l.extend(up.map(|x| Ladder { menu: "Video > Upscale Resolution", ..x }));
+    l.extend(up.map(|x| Ladder { cost: if x.steps.len() == 4 { vec![0.0, 0.07, 0.08, 0.2] } else { vec![] }, menu: "Video > Upscale Resolution", ..x }));
     if old {
         let v = ["NVIDIA DLSS 4.0", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.5 L"];
         l.extend(Ladder::new(&doc, "_upscaleModeSelect", "DLSS version", Model, 0, v.iter().map(|v| step(v, &[("@_value", "_upscaleModeSelect", v)])).collect()).map(|x| Ladder { cost: vec![0.0, 0.18, 0.03], menu: "Video > Upscale Mode", ..x }));
@@ -512,7 +548,9 @@ impl Profile {
         all
     }
     fn edits(&self, set: &[(String, String, String)]) -> Vec<Edit> {
-        set.iter().filter_map(|(g, k, v)| { let old = self.doc.get(g, k)?; (!same(old, v)).then(|| Edit { group: g.clone(), key: k.clone(), old: old.into(), new: v.clone() }) }).collect()
+        set.iter().filter_map(|(g, k, v)| {
+            // A quality level at its default has no line yet. It gets one, and loses it again when undone.
+            let old = self.doc.get(g, k).or_else(|| (g.starts_with('@') && k.ends_with("LevelSelect")).then_some(""))?; (!same(old, v)).then(|| Edit { group: g.clone(), key: k.clone(), old: old.into(), new: v.clone() }) }).collect()
     }
     /// Raises a frame rate limit that is below the target. A game's own limit of 0 is no limit.
     pub fn unlimit(&self, target: f32) -> Option<Change> {
@@ -543,14 +581,23 @@ pub fn keep(id: &str, r: Option<Record>) -> Result<(), String> {
 }
 
 /// Copies the file aside, then writes. The copy from before the first change is never replaced.
+/// The file from before a preset was written out as single values.
+const WHOLE: &str = "with-preset.bak";
+fn folder(id: &str) -> PathBuf { config::data_dir().join("tune").join(id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>()) }
 pub fn write(id: &str, file: &Path, edits: &[Edit]) -> Result<(), String> {
     let mut d = Doc::open(file).ok_or("The game's settings file could not be read.")?;
-    let name: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    let safe = config::data_dir().join("tune").join(name);
+    let safe = folder(id);
     fs::create_dir_all(&safe).map_err(|e| e.to_string())?;
     let copy = safe.join(file.file_name().unwrap_or_default());
     if !copy.exists() { fs::copy(file, &copy).map_err(|e| format!("No backup could be made, so nothing was changed: {e}"))?; }
-    for e in edits { if !d.set(&e.group, &e.key, &e.new) { return Err(format!("{} is no longer in the settings file. Nothing was changed.", e.key)); } }
+    let mut keys: Vec<(String, String)> = vec![];
+    if d.text.contains("<EngineOptionSave ") { keys = crimson(d.clone(), false).ladders.iter().filter(|l| l.id.ends_with("LevelSelect")).map(|l| { let s = &l.steps[0].set[0]; (s.0.clone(), s.1.clone()) }).collect(); }
+    if edits.iter().any(|e| e.key.ends_with("LevelSelect") && !e.new.is_empty()) {
+        // The preset cannot be put together again from single values, so the file as it was is kept for that.
+        let before = d.bytes();
+        if d.spell_out(&keys) { fs::write(safe.join(WHOLE), before).map_err(|e| format!("No backup could be made, so nothing was changed: {e}"))?; }
+    }
+    for e in edits { if !(if e.new.is_empty() { d.get(&e.group, &e.key).is_none() || d.drop_line(&e.key) } else { d.set(&e.group, &e.key, &e.new) }) { return Err(format!("{} is no longer in the settings file. Nothing was changed.", e.key)); } }
     d.save().map_err(|e| format!("The settings file could not be written: {e}"))
 }
 
@@ -558,8 +605,8 @@ pub fn write(id: &str, file: &Path, edits: &[Edit]) -> Result<(), String> {
 /// Which changes the game's file already shows, so the list can tick them off.
 pub fn held(file: &Path, all: &[Change]) -> Vec<bool> {
     let d = Doc::open(file);
-    // A line that is gone means the game's default was picked: Crimson Desert leaves those out.
-    all.iter().map(|c| !c.edits.is_empty() && d.as_ref().is_some_and(|d| c.edits.iter().all(|e| d.get(&e.group, &e.key).map_or(e.group.starts_with('@'), |v| same(v, &e.new))))).collect()
+    // A line that is gone means a preset or the game's default was picked: Crimson Desert leaves those out.
+    all.iter().map(|c| !c.edits.is_empty() && d.as_ref().is_some_and(|d| c.edits.iter().all(|e| d.get(&e.group, &e.key).map_or_else(|| e.group.starts_with('@') && match d.preset() { Some(p) if NAMED.contains(&p) => p == e.new, _ => !e.old.is_empty() }, |v| same(v, &e.new))))).collect()
 }
 pub fn reverted(file: &Path, edits: &[Edit]) -> usize { Doc::open(file).map_or(0, |d| edits.iter().filter(|e| d.get(&e.group, &e.key).map_or(!e.group.starts_with('@'), |v| !same(v, &e.new))).count()) }
 
@@ -569,7 +616,12 @@ pub fn undo(id: &str) -> Result<usize, String> {
     let path = Path::new(&r.file);
     let d = Doc::open(path).ok_or("The game's settings file could not be read.")?;
     let back: Vec<Edit> = r.changes.iter().flat_map(|c| &c.edits).chain(&r.extra).filter(|e| d.get(&e.group, &e.key).map_or(e.group.starts_with('@'), |v| same(v, &e.new))).map(|e| Edit { new: e.old.clone(), old: e.new.clone(), ..e.clone() }).collect();
-    write(id, path, &back)?;
+    let whole = folder(id).join(WHOLE);
+    if let Ok(b) = fs::read(&whole) {
+        let tmp = path.with_extension("vanta-tmp");
+        fs::write(&tmp, b).and_then(|_| fs::rename(&tmp, path)).map_err(|e| format!("The settings file could not be written: {e}"))?;
+        let _ = fs::remove_file(&whole);
+    } else { write(id, path, &back)?; }
     // The next first change starts from here.
     let _ = keep(id, None);
     Ok(back.len())
@@ -679,6 +731,29 @@ mod tests {
         assert_eq!(d.text, "<A>\n<EngineOptionGraphics Name=\"g\" T=\"x\">\n\t\t\t<EnumSelectQualityLevel Name=\"_waterQualityLevelSelect\" _select=\"High\"/>\n</EngineOptionGraphics>\n</A>");
         assert!(!p.doc.set("@_select", "_waterQualityLevelSelect", "Low") && !p.doc.set("@_select", "_postProcessingQualityLevelSelect", "Low"));
         assert_eq!(p.doc.text, CRIMSON.replace("_selectPreset=\"High\"", "_selectPreset=\"Custom\"").replace("lightingQualityLevelSelect\" _select=\"Cinematic", "lightingQualityLevelSelect\" _select=\"High").replace("_value=\"Cinematic", "_value=\"Low"));
+    }
+    /// What the game wrote on a real PC after its Ultra preset was picked.
+    const PRESET: &str = "<EngineOptionSave ReflectObjectXMLDataVersion=\"9\" _selectPreset=\"Ultra\">\n\t<EngineOption Name=\"_option\" Template=\"/OS_M_Windows::Ultra.engineoption\" _check__graphicsOption=\"True\">\n\t\t<EngineOptionResolution Name=\"_resolutionOption\">\n\t\t\t<OptionStringVector Name=\"_upscaleModeSelect\" _value=\"NVIDIA DLSS 4.0\"/>\n\t\t\t<EnumSelectResolutionScale Name=\"_upscaleResolution\" _select=\"67%\"><E _mode=\"67%\"/><E _mode=\"59%\"/><E _mode=\"50%\"/></EnumSelectResolutionScale>\n\t\t</EngineOptionResolution>\n\t</EngineOption>\n</EngineOptionSave>\n";
+    #[test]
+    fn a_preset_is_written_out_and_put_back() {
+        let p = crimson(doc("p.xml", PRESET.as_bytes()), true);
+        let level = |p: &Profile, n: &str| p.ladders.iter().find(|l| l.name == n).map(|l| l.steps[l.at].label.clone()).unwrap();
+        assert!(level(&p, "Lighting") == "Ultra" && level(&p, "Shadows") == "Ultra");
+        let (at, _) = choose(&p.ladders, &shot(54.0, Some(98.0)), 74.0, 1.0);
+        let c = p.changes(&at, &BTreeMap::new());
+        // Everything listed is really written, apart from what the file can never show.
+        assert!(c.len() > 2 && c.iter().all(|c| !c.edits.is_empty() || c.name == "Ray Reconstruction"), "{c:?}");
+        let mut d = p.doc.clone();
+        let keys: Vec<_> = p.ladders.iter().filter(|l| l.id.ends_with("LevelSelect")).map(|l| (l.steps[0].set[0].0.clone(), l.id.clone())).collect();
+        assert!(keys.len() == 11 && d.spell_out(&keys) && !d.spell_out(&keys));
+        for e in c.iter().flat_map(|c| &c.edits) { assert!(d.set(&e.group, &e.key, &e.new)); }
+        assert!(d.text.contains("::Default.engineoption\"") && !d.text.contains("::Ultra") && d.text.matches("LevelSelect\"").count() == 11);
+        let q = crimson(d, true);
+        for (l, a) in p.ladders.iter().zip(&at).filter(|(l, _)| l.id != RECONSTRUCTION) { assert_eq!(level(&q, &l.name), l.steps[*a].label, "{}", l.name); }
+        // A line that was added goes away again.
+        let mut d = doc("w.xml", b"<A>\n<EngineOptionGraphics Name=\"g\" T=\"x\">\n</EngineOptionGraphics>\n</A>");
+        let old = d.text.clone();
+        assert!(d.set("@_select", "_waterQualityLevelSelect", "Low") && d.drop_line("_waterQualityLevelSelect") && d.text == old);
     }
     #[test]
     fn advice_for_a_slow_game_never_raises() {

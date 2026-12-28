@@ -151,6 +151,12 @@ pub struct Config {
     pub key_bench: String,
     pub key_tune: String,
     pub tune_aim: Aim,
+    /// Work the window with a controller.
+    pub pad: bool,
+    /// Strength of its vibration, 0 is off.
+    pub rumble: f32,
+    /// Look for new versions once a day.
+    pub updates: bool,
     pub phone: bool,
     pub phone_port: u16,
     pub phone_token: String,
@@ -185,7 +191,7 @@ impl Default for Config {
             overlay_opacity: 0.8, overlay_scale: 1.0, overlay_in_clips: false, cpu_alert: 90.0, gpu_alert: 84.0,
             replay: true, replay_secs: 30, replay_fps: 60, replay_quality: 24, replay_mic: true, clips_dir: videos.to_string_lossy().into(),
             bench_secs: 60, key_overlay: "Alt+F9".into(), key_replay: "Alt+F10".into(), key_help: "Alt+F11".into(), key_bench: "Alt+F8".into(), key_tune: "Alt+F7".into(), tune_aim: Aim::Balanced,
-            phone: false, phone_port: 47800, phone_token: String::new(),
+            pad: true, rumble: 0.7, updates: true, phone: false, phone_port: 47800, phone_token: String::new(),
             pinned: vec![
                 Pinned { name: "WhatsApp".into(), target: "whatsapp:".into() },
                 Pinned { name: "YouTube".into(), target: "https://www.youtube.com".into() },
@@ -208,6 +214,8 @@ impl Config {
     }
     /// Sound level, 0 when sound is off.
     pub fn level(&self) -> f32 { if self.sound { self.volume } else { 0.0 } }
+    /// Strength of the controller's vibration, 0 when it is not used.
+    pub fn buzz(&self) -> f32 { if self.pad { self.rumble } else { 0.0 } }
     /// Default settings, keeping what the user added: games, apps, keys and folders.
     pub fn reset(&self) -> Self {
         let c = self.clone();

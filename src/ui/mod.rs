@@ -5,9 +5,11 @@ mod game;
 mod info;
 mod look;
 mod media;
+mod pad;
 mod pages;
 mod play;
 mod raster;
+mod storage;
 mod tune;
 pub mod setup;
 mod window;
@@ -19,11 +21,11 @@ use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-pub enum Page { Play, Boost, Mode, Library, Past, Live, Tune, Overlay, Benchmark, Reports, Network, Replays, Help, Phone, General, SetLook, SetMode, SetOverlay, SetReplays, SetGames, SetKeys, SetMore, Account }
+pub enum Page { Play, Boost, Mode, Library, Past, Storage, Live, Tune, Overlay, Benchmark, Reports, Network, Replays, Help, Phone, General, SetLook, SetMode, SetOverlay, SetReplays, SetGames, SetKeys, SetMore, Account }
 /// Every feature keeps its own settings beside it. The last place is the gear, which has all of them.
 const NAV: &[(&str, &[(Page, &str)])] = &[
     ("Home", &[(Page::Play, "Home"), (Page::Boost, "Apps to close"), (Page::Mode, "Gaming mode options")]),
-    ("Games", &[(Page::Library, "Installed"), (Page::Past, "Previously played")]),
+    ("Games", &[(Page::Library, "Installed"), (Page::Past, "Previously played"), (Page::Storage, "Storage")]),
     ("Performance", &[(Page::Live, "Live"), (Page::Tune, "Tune"), (Page::Overlay, "Overlay"), (Page::Benchmark, "Benchmark"), (Page::Reports, "Reports"), (Page::Network, "Network")]),
     ("Replays", &[(Page::Replays, "Replays")]),
     ("AI help", &[(Page::Help, "AI help")]),
@@ -78,7 +80,7 @@ pub struct App {
     pub chat: Arc<Mutex<Vec<(bool, String)>>>, pub asking: Arc<AtomicBool>, pub question: String, pub osd: Option<(TextureHandle, Instant)>, pub osd_fonts: Option<(ab_glyph::FontVec, ab_glyph::FontVec)>, pub more: bool,
     pub search: String, pub key: String, pub url: (String, String), pub report: Option<String>, pub compare: Option<String>, pub ask_delete: Option<String>,
     pub launchers: Vec<Game>, pub picker: Option<pages::Picker>, pub options: Option<String>, pub pick_for: pages::PickFor, pub rec: Option<usize>, pub ask_reset: bool,
-    pub account: account::Form, pub shelf: Shelf, pub infos: info::Infos, pub stage: game::Stage, pub pics: media::Pics, pub open: Option<String>, pub sort: pages::Sort, pub tuned: tune::Tuned,
+    pub account: account::Form, pub shelf: Shelf, pub infos: info::Infos, pub stage: game::Stage, pub pics: media::Pics, pub open: Option<String>, pub sort: pages::Sort, pub tuned: tune::Tuned, pub pad: pad::Pad, pub sizes: storage::Sizes,
 }
 
 pub fn run() {
@@ -114,7 +116,7 @@ impl App {
             fx: Default::default(), art: art::Art::new(ctx), picked: Default::default(), fast,
             hero: None, old_hero: None, chat: Default::default(), asking: Default::default(), question: String::new(), osd: None, osd_fonts: None, more: false,
             search: String::new(), key: String::new(), url: Default::default(), report: None, compare: None, ask_delete: None, launchers: crate::library::launchers(), picker: None, options: None, pick_for: pages::PickFor::Game, rec: None, ask_reset: false,
-            account: Default::default(), shelf: Shelf::default(), infos: Default::default(), stage: Default::default(), pics: Default::default(), open: None, sort: pages::Sort::Recent, tuned: Default::default() }
+            account: Default::default(), shelf: Shelf::default(), infos: Default::default(), stage: Default::default(), pics: Default::default(), open: None, sort: pages::Sort::Recent, tuned: Default::default(), pad: Default::default(), sizes: Default::default() }
     }
     fn shelve(&mut self, d: &Data) {
         if self.page != Page::Past && self.open.is_none() { self.art.drop_past(); }
@@ -226,7 +228,8 @@ impl window::Pages for App {
         if self.cfg.quit_on_close && ctx.input(|i| i.viewport().close_requested()) && let Some(a) = Api::connect() { a.post("/api/cmd", &Cmd::Quit); }
         self.shelve(&d);
         let t = Skin::of(&self.cfg);
-        self.fx.step(&d.live, d.online, self.cfg.level());
+        self.fx.step(&d.live, d.online, self.cfg.level(), self.cfg.buzz());
+        self.pad_input(&ctx, &d);
         self.fast.store(self.fx.moving(), Relaxed);
         // The old picture stays until the new one is ready, then they cross over.
         let home = self.page == Page::Play;
@@ -268,6 +271,7 @@ impl window::Pages for App {
                 resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Settings"));
                 gear(ui.painter(), r.center(), if NAV[NAV.len() - 1].1.iter().any(|p| p.0 == self.page) { t.accent } else if resp.hovered() || resp.has_focus() { t.text } else { t.dim });
                 if resp.on_hover_text("Settings").clicked() { self.page = Page::General; }
+                if d.live.update.version > 0 && d.live.game.is_none() && t.primary(ui, "Update").on_hover_text(format!("Vanta {} is ready", d.live.update.version)).clicked() { self.page = Page::General; self.leave_game(); }
                 let s = if !d.online { "Connecting" } else if d.live.gaming { "Gaming mode on" } else { "" };
                 ui.label(RichText::new(s).font(bold(18.0)).color(if d.live.gaming { t.accent } else { t.dim }));
             });
@@ -286,12 +290,14 @@ impl window::Pages for App {
                 });
                 ui.add_space(8.0);
             }
+            self.pad_page(ui);
             if self.page == Page::Play { return self.play(ui, &t, &d); }
             ScrollArea::vertical().id_salt((self.page as u8, &self.open, self.options.is_some())).auto_shrink(false).show(ui, |ui| {
-                Frame::new().inner_margin(Margin { left: 12, right: 26, bottom: 24, top: 0 }).show(ui, |ui| { ui.set_max_width(ui.available_width().min(1180.0)); self.page(ui, &t, &d); });
+                Frame::new().inner_margin(Margin { left: 12, right: 26, bottom: 24, top: 0 }).show(ui, |ui| { ui.set_max_width(ui.available_width().min(1180.0)); self.page(ui, &t, &d); self.pad_scroll(ui); });
             });
         });
         drop(d);
+        self.pad_marks(&ctx, &t);
 
         if let Some((s, at)) = &self.toast {
             if at.elapsed().as_secs() < 5 {

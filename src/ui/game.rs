@@ -135,6 +135,7 @@ impl App {
             if i.average > 0 { stat(ui, t, "Average player", length_text(i.average), t.text); }
             if i.score > 0 { stat(ui, t, if i.metacritic { "Metacritic" } else { "Critics" }, i.score.to_string(), score_color(i.score)); }
             if i.liked > 0 { stat(ui, t, "Players who like it", format!("{}%", i.liked), score_color(i.liked)); }
+            if g.store != "Past" && let Some(b) = self.sizes.of(&g.id) { stat(ui, t, "On this PC", super::storage::size_text(b), t.text); }
             let h = self.shelf.history().clone();
             if let Some(r) = h.sessions(g).iter().find_map(|p| report(d, p)).filter(|r| r.fps > 0.0) { stat(ui, t, "FPS last time", format!("{:.0}", r.fps), t.text); }
         });

@@ -1,6 +1,6 @@
 //! Home: the gaming mode button comes first. Under it, its settings and the last game.
 use super::{App, Data, Page, art::Kind, look::*};
-use crate::{config::ThemeKind, core::Cmd, library::Game, sound, state::Live};
+use crate::{config::ThemeKind, core::Cmd, library::Game, pad::{self, Buzz}, sound, state::Live};
 use egui::*;
 use std::{f32::consts::TAU, time::Instant};
 
@@ -17,20 +17,20 @@ impl Fx {
     fn t(&self) -> f32 { self.at.elapsed().as_secs_f32() }
     pub fn moving(&self) -> bool { matches!(self.phase, Phase::Hit | Phase::Falling) && self.t() < 1.2 }
     /// Shows "on" in the same frame as the click. The burst plays over it and never delays anything.
-    pub fn ignite(&mut self, level: f32) { if !matches!(self.phase, Phase::Hit | Phase::On) { self.go(Phase::Hit); sound::play(sound::Kind::Hit, level); } }
-    fn cool(&mut self, level: f32) { self.go(Phase::Falling); sound::play(sound::Kind::Fall, level); }
-    fn lit(&self) -> bool { matches!(self.phase, Phase::Hit | Phase::On) }
+    pub fn ignite(&mut self, level: f32, buzz: f32) { if !matches!(self.phase, Phase::Hit | Phase::On) { self.go(Phase::Hit); sound::play(sound::Kind::Hit, level); pad::buzz(Buzz::On, buzz); } }
+    pub fn cool(&mut self, level: f32, buzz: f32) { self.go(Phase::Falling); sound::play(sound::Kind::Fall, level); pad::buzz(Buzz::Off, buzz); }
+    pub fn lit(&self) -> bool { matches!(self.phase, Phase::Hit | Phase::On) }
 
-    pub fn step(&mut self, l: &Live, online: bool, level: f32) {
+    pub fn step(&mut self, l: &Live, online: bool, level: f32, buzz: f32) {
         if !online { return; }
         if !self.known { self.known = true; if l.gaming { self.phase = Phase::On; } return; }
         let t = self.t();
         match self.phase {
             // Follow changes made elsewhere: a game starting, the tray or the phone.
-            Phase::Off if l.gaming => self.ignite(level),
+            Phase::Off if l.gaming => self.ignite(level, buzz),
             Phase::Hit if t > 1.1 && l.gaming => self.go(Phase::On),
             Phase::Hit if t > 6.0 => self.go(Phase::Off),
-            Phase::On if !l.gaming => self.cool(level),
+            Phase::On if !l.gaming => self.cool(level, buzz),
             Phase::Falling if t > 0.3 && !l.gaming => self.go(Phase::Off),
             Phase::Falling if t > 8.0 => self.go(Phase::On),
             _ => {}
@@ -133,10 +133,11 @@ impl App {
             let hit = panel(ui, t, q, &format!("Play {name}"), &note, 50.0).clicked();
             let pic = Rect::from_min_size(q.min + vec2(12.0, 10.0), vec2(45.0, 68.0));
             if let Some(x) = self.art.get(ui.ctx(), &g, Kind::Cover) { let s = x.resolution_vec2(); let k = (pic.width() / s.x).max(pic.height() / s.y); Image::new(&x).uv(Rect::from_center_size(pos2(0.5, 0.5), pic.size() / (s * k))).corner_radius(t.radius.min(6)).paint_at(ui, pic); }
-            if hit { self.fx.ignite(self.cfg.level()); self.cmd(Cmd::Launch { id: g.id.clone() }); }
+            if hit { self.fx.ignite(self.cfg.level(), self.cfg.buzz()); self.cmd(Cmd::Launch { id: g.id.clone() }); }
         } else if panel(ui, t, q, "Add a game", "Choose its program file", 0.0).clicked() { self.page = Page::Library; }
 
-        if self.cfg.home_numbers {
+        // The help for the controller takes this place while one is in use.
+        if self.cfg.home_numbers && !self.pad.on {
         let wide = self.numbers(&p.with_clip_rect(Rect::NOTHING), t, l, 0.0, foot) - 26.0;
         self.numbers(&p, t, l, mid - wide / 2.0, foot);
         }
@@ -202,7 +203,7 @@ impl App {
             p.rect_filled(ui.ctx().content_rect(), 0, Color32::WHITE.gamma_multiply(0.22 * (-el * 14.0).exp()));
         }
         if resp.clicked() {
-            if self.fx.lit() { self.fx.cool(self.cfg.level()); self.cmd(Cmd::Gaming { on: false }); } else { self.fx.ignite(self.cfg.level()); self.cmd(Cmd::Gaming { on: true }); }
+            self.flip_gaming(false);
         }
     }
 

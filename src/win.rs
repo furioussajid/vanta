@@ -427,6 +427,13 @@ pub fn decrypt(s: &str) -> Option<String> {
     String::from_utf8(dpapi(&BASE64_STANDARD.decode(s).ok()?, false)?).ok()
 }
 
+/// Free and total bytes of a drive such as "C:".
+pub fn disk_space(drive: &str) -> Option<(u64, u64)> {
+    let (mut free, mut all) = (0u64, 0u64);
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide(&format!("{drive}\\")).as_ptr(), &mut free, &mut all, null_mut()) } != 0;
+    (ok && all > 0).then_some((free, all))
+}
+
 // ---- input ----------------------------------------------------------------
 fn send(inputs: &[INPUT]) { unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) }; }
 fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {

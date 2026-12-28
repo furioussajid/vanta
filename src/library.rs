@@ -102,11 +102,31 @@ fn tidy(name: &str) -> String {
     s.split_whitespace().enumerate().take_while(|(i, w)| *i == 0 || !version(w)).map(|x| x.1).collect::<Vec<_>>().join(" ").trim_matches([' ', '-']).into()
 }
 
+const INSIDE: &[&str] = &["bin", "binaries", "win64", "win32", "windows", "x64", "x86", "bin64", "bin32", "game", "build", "release", "retail", "engine", "system", "client", "launcher", "app", "content", "files"];
+const ABOVE: &[&str] = &["games", "common", "steamapps", "steamlibrary", "program files", "program files (x86)", "downloads", "desktop", "documents", "users", "epic games", "gog games", "ea games", "apps", "programs", "my games", "temp"];
+/// "Games 5" and "Games" are places to keep games, not games.
+fn is_shelf(low: &str) -> bool { ABOVE.contains(&low.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ')) || low.starts_with("games ") }
+/// The whole folder of a game, also when only its program file is known. None when that file lies loose among others.
+pub fn root(g: &Game) -> Option<PathBuf> {
+    let d = Path::new(&g.dir);
+    if d.is_dir() { return Some(d.into()); }
+    let mut best = None;
+    let mut unreal = false;
+    for a in Path::new(if g.dir.is_empty() { &g.exe } else { &g.dir }).ancestors().skip(1) {
+        let Some(n) = a.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { break };
+        if INSIDE.contains(&n.as_str()) { unreal |= n == "binaries"; continue; }
+        if is_shelf(&n) { break; }
+        best = Some(a.to_path_buf());
+        // Unreal games have one more folder around the project.
+        if unreal { unreal = false; continue; }
+        break;
+    }
+    best
+}
+
 /// A readable name for a game added by hand. The folder usually says more than the
 /// program file, which can be "FSD.exe" or "Game-Win64-Shipping.exe".
 pub fn guess_name(exe: &str) -> String {
-    const INSIDE: &[&str] = &["bin", "binaries", "win64", "win32", "windows", "x64", "x86", "bin64", "bin32", "game", "build", "release", "retail", "engine", "system", "client", "launcher", "app", "content", "files"];
-    const ABOVE: &[&str] = &["games", "common", "steamapps", "steamlibrary", "program files", "program files (x86)", "downloads", "desktop", "documents", "users", "epic games", "gog games", "ea games", "apps", "programs", "my games", "temp"];
     let p = Path::new(exe);
     let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     // Unreal games sit in <name>\\<project>\\Binaries\\Win64, and the project can be a code name.
@@ -115,8 +135,7 @@ pub fn guess_name(exe: &str) -> String {
         let Some(n) = d.file_name().map(|n| n.to_string_lossy().into_owned()) else { break };
         let low = n.to_lowercase();
         if INSIDE.contains(&low.as_str()) { unreal |= low == "binaries"; continue; }
-        // "Games 5" and "Games" are places to keep games, not games.
-        if ABOVE.contains(&low.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ')) { break; }
+        if is_shelf(&low) { break; }
         let t = tidy(&n);
         if t.is_empty() { continue; }
         if unreal && project.is_none() { project = Some(t); continue; }
@@ -253,6 +272,12 @@ mod tests {
             (r"C:\Games\Palworld [Repack]\Pal\Binaries\Win64\Palworld-Win64-Shipping.exe", "Palworld"), (r"E:\Games\celeste.exe", "celeste"), (r"E:\Foo-Win64-Shipping.exe", "Foo"), (r"C:\Program Files\Marvel's Spider-Man 2\Spider-Man2.exe", "Marvel's Spider-Man 2")] {
             assert_eq!(guess_name(p), n);
         }
+    }
+    #[test]
+    fn the_whole_game_folder_is_found() {
+        let f = |p: &str| root(&game("Manual", p, "x".into(), p.into(), p.into())).map(|p| p.to_string_lossy().into_owned());
+        for (p, r) in [(r"Q:\games prime\Crimson\bin64\C.exe", Some(r"Q:\games prime\Crimson")), (r"Q:\Games\Palworld\Pal\Binaries\Win64\P.exe", Some(r"Q:\Games\Palworld")), (r"Q:\Games\celeste.exe", None), (r"Q:\a.exe", None),
+            (r"Q:\Games\Pal\Binaries\Win64\P.exe", Some(r"Q:\Games\Pal"))] { assert_eq!(f(p).as_deref(), r, "{p}"); }
     }
     #[test]
     fn finds_the_program_in_a_command() {

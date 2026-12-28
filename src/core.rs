@@ -7,7 +7,7 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::{P
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Cmd {
-    Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit, Sync,
+    Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit, Sync, UpdateCheck, Update,
     FlushDns, ReconnectWifi, Rescan, Setup, SetKey { key: String }, NewPhoneCode, Usb,
     Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneSwap, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
     /// Only in the hidden test mode.
@@ -127,32 +127,7 @@ impl Core {
         match cmd {
             Cmd::Gaming { on: true } => { self.declined.store(false, Relaxed); self.enter(false) }
             Cmd::Gaming { on: false } => { self.declined.store(true, Relaxed); self.leave() }
-            Cmd::Launch { id } => {
-                let g = self.games.read().unwrap().iter().find(|g| g.id == id).cloned().ok_or("Game not found. Rescan the library.")?;
-                let cfg = self.config();
-                let mut launchers = library::launchers();
-                launchers.extend(cfg.own_launchers.iter().map(library::own_launcher));
-                let start = cfg.starts.get(&id).cloned().unwrap_or_default();
-                let key = if start.launcher == "Launcher:goggalaxy" { library::game_exe(&g, &start).and_then(|e| history::galaxy_key(&e)) } else { None };
-                let (first, then) = library::plan(&g, &start, &launchers, key.as_deref())?;
-                self.declined.store(false, Relaxed);
-                self.enter(true);
-                if let Some(l) = first {
-                    let file = l.target.rsplit('\\').next().unwrap_or_default().to_lowercase();
-                    let pids = || win::processes().into_iter().filter(|p| p.exe.to_lowercase() == file).map(|p| p.pid).collect::<std::collections::HashSet<_>>();
-                    if pids().is_empty() {
-                        self.notify(format!("Opening the launcher, then {}", g.name));
-                        win::shell_open(&l.target, &l.args, false)?;
-                        // The game follows once the launcher shows its window, or after 25 seconds.
-                        let end = Instant::now() + Duration::from_secs(25);
-                        while Instant::now() < end && win::app_windows(&pids()).is_empty() { thread::sleep(Duration::from_millis(300)); }
-                        thread::sleep(Duration::from_secs(2));
-                    }
-                }
-                win::shell_open(&then.target, &then.args, false)?;
-                *self.awaited.lock().unwrap() = Some((id, Instant::now()));
-                self.notify(format!("Starting {}", g.name));
-            }
+            Cmd::Launch { id } => self.start_game(&id, true)?,
             Cmd::SaveReplay => {
                 let save = || {
                     let r = self.recorder.lock().unwrap().as_ref().map(|r| r.1.clone()).ok_or("Replay runs while gaming mode is on. Turn gaming mode on first.")?;
@@ -164,6 +139,7 @@ impl Core {
                 match save() {
                     Ok((p, secs)) => {
                         self.live.write().unwrap().clips_rev += 1;
+                        crate::pad::buzz(crate::pad::Buzz::Saved, self.config().buzz());
                         self.say_on_screen(format!("Replay saved: last {secs:.0} seconds"), true);
                         self.notify(format!("Replay saved: {}", p.display()));
                     }
@@ -179,6 +155,8 @@ impl Core {
             Cmd::TuneApply => self.tune_restart(crate::tuner::Restart::Apply)?,
             Cmd::TuneBack => self.tune_restart(crate::tuner::Restart::Back)?,
             Cmd::TuneRestart => self.tune_restart(crate::tuner::Restart::Plain)?,
+            Cmd::UpdateCheck => self.update_check(true),
+            Cmd::Update => self.update_now()?,
             Cmd::TuneSwap => { self.show_card(); if let Err(e) = self.tune_swap() { self.say_on_screen(e.clone(), false); return Err(e); } }
             Cmd::TuneKey => {
                 // Without the card in view the key does the plain thing: measure.
@@ -278,13 +256,41 @@ impl Core {
         }
     }
 
+    /// Opens a game its chosen way. A restart for tuning leaves gaming mode as it is.
+    pub(crate) fn start_game(self: &Arc<Self>, id: &str, gaming: bool) -> Result<(), String> {
+        let g = self.games.read().unwrap().iter().find(|g| g.id == id).cloned().ok_or("Game not found. Rescan the library.")?;
+        let cfg = self.config();
+        let mut launchers = library::launchers();
+        launchers.extend(cfg.own_launchers.iter().map(library::own_launcher));
+        let start = cfg.starts.get(id).cloned().unwrap_or_default();
+        let key = if start.launcher == "Launcher:goggalaxy" { library::game_exe(&g, &start).and_then(|e| history::galaxy_key(&e)) } else { None };
+        let (first, then) = library::plan(&g, &start, &launchers, key.as_deref())?;
+        if gaming { self.declined.store(false, Relaxed); self.enter(true); }
+        if let Some(l) = first {
+            let file = l.target.rsplit('\\').next().unwrap_or_default().to_lowercase();
+            let pids = || win::processes().into_iter().filter(|p| p.exe.to_lowercase() == file).map(|p| p.pid).collect::<std::collections::HashSet<_>>();
+            if pids().is_empty() {
+                self.notify(format!("Opening the launcher, then {}", g.name));
+                win::shell_open(&l.target, &l.args, false)?;
+                // The game follows once the launcher shows its window, or after 25 seconds.
+                let end = Instant::now() + Duration::from_secs(25);
+                while Instant::now() < end && win::app_windows(&pids()).is_empty() { thread::sleep(Duration::from_millis(300)); }
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+        win::shell_open(&then.target, &then.args, false)?;
+        *self.awaited.lock().unwrap() = Some((id.to_string(), Instant::now()));
+        self.notify(format!("Starting {}", g.name));
+        Ok(())
+    }
+
     /// Switches Windows settings and reports "on" at once. Closing apps follows in the background.
     fn enter(self: &Arc<Self>, auto: bool) {
         let mut a = self.active.lock().unwrap();
         if let Some(x) = a.as_mut() { if auto { x.since = Instant::now(); } return; }
         let cfg = self.config();
         // The window plays its own sound in step with the animation.
-        if !self.watched() { crate::sound::play(crate::sound::Kind::Hit, cfg.level()); }
+        if !self.watched() { crate::sound::play(crate::sound::Kind::Hit, cfg.level()); crate::pad::buzz(crate::pad::Buzz::On, cfg.buzz()); }
         let (snap, log) = gaming::enter(&cfg);
         *a = Some(Active { snap, auto, since: Instant::now(), seen: false });
         { let mut l = self.live.write().unwrap(); (l.busy, l.gaming, l.log) = (true, true, log); }
@@ -317,7 +323,7 @@ impl Core {
         let Some(x) = a.take() else { return };
         { let mut l = self.live.write().unwrap(); l.busy = true; l.gaming = false; }
         let cfg = self.config();
-        if !self.watched() { crate::sound::play(crate::sound::Kind::Fall, cfg.level()); }
+        if !self.watched() { crate::sound::play(crate::sound::Kind::Fall, cfg.level()); crate::pad::buzz(crate::pad::Buzz::Off, cfg.buzz()); }
         let mut log: Vec<String> = self.link.resume().into_iter().map(|s| format!("Resumed {s}")).collect();
         log.extend(gaming::leave(x.snap, cfg.reopen.then_some(cfg.reopen_as)));
         let mut l = self.live.write().unwrap();
@@ -347,6 +353,8 @@ impl Core {
         });
         let c = self.clone();
         thread::spawn(move || c.keep_synced());
+        let c = self.clone();
+        thread::spawn(move || c.watch_updates());
         let c = self.clone();
         thread::spawn(move || {
             let mut m = network::Monitor::default();
@@ -380,8 +388,12 @@ impl Core {
         let (mut tune, mut blind, mut had): (Option<Session>, f32, u64) = (None, 0.0, 0);
         let (mut last_slow, mut last_pid) = (Instant::now() - Duration::from_secs(5), 0);
         let mut looked = Instant::now();
+        // While a game restarts for tuning, gaming mode stays exactly as it is until the game is back.
+        let mut held: Option<Instant> = None;
         loop {
             let cfg = self.config();
+            if crate::tuner::holds(&self.live.read().unwrap()) { held = Some(Instant::now() + Duration::from_secs(240)); }
+            else if play.as_ref().is_some_and(|p| p.gone.is_none() && win::is_running(p.pid)) || held.is_some_and(|h| h < Instant::now()) { held = None; }
             let mut pid = win::foreground_pid();
             let front = pid;
             // The same window in front is looked up again now and then: the list of games may have changed.
@@ -411,7 +423,7 @@ impl Core {
                             let galaxy = history::galaxy_key(&win::process_path(pid).unwrap_or_default()).or_else(|| history::galaxy_key(&g.exe)).map(|k| { let m = history::galaxy_minutes(&k); (k, m) });
                             let log = Played { id: g.id.clone(), name: g.name.clone(), start: history::now(), ..Default::default() };
                             play = Some(Playing { pid, session: Session::new(&g.name, false), game: g, gone: None, log, noted: 0.0, galaxy });
-                            if cfg.auto_detect && !self.declined.load(Relaxed) { let c = self.clone(); thread::spawn(move || c.enter(true)); }
+                            if cfg.auto_detect && held.is_none() && !self.declined.load(Relaxed) { let c = self.clone(); thread::spawn(move || c.enter(true)); }
                         }
                     }
                 }
@@ -502,7 +514,7 @@ impl Core {
                         self.link.watch(0);
                         self.bench.store(false, Relaxed);
                         { let mut l = self.live.write().unwrap(); if l.tune.stage.measuring() { l.tune.stage = crate::tuner::Stage::Failed; l.tune.note = "The game closed before the measurement was done.".into(); } }
-                        self.declined.store(false, Relaxed);
+                        if held.is_none() { self.declined.store(false, Relaxed); }
                         { let mut l = self.live.write().unwrap(); l.game = None; l.fps = 0.0; l.low1 = 0.0; l.latency = None; l.frame_graph.clear(); }
                         if p.session.t >= 60.0 {
                             let (mut log, galaxy) = (p.log, p.galaxy);
@@ -517,7 +529,7 @@ impl Core {
                 if let Ok(mut a) = self.active.try_lock() && let Some(x) = a.as_mut() {
                     x.seen |= play.is_some();
                     // Launched from here but the game never appeared: undo after five minutes.
-                    let done = cfg.auto_off && x.auto && play.is_none() && !crate::tuner::holds(&self.live.read().unwrap()) && (x.seen || x.since.elapsed().as_secs() > 300);
+                    let done = cfg.auto_off && x.auto && play.is_none() && held.is_none() && (x.seen || x.since.elapsed().as_secs() > 300);
                     drop(a);
                     if done { let c = self.clone(); thread::spawn(move || c.leave()); }
                 }
