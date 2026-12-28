@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::{P
 pub enum Cmd {
     Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit, Sync,
     FlushDns, ReconnectWifi, Rescan, Setup, SetKey { key: String }, NewPhoneCode, Usb,
-    Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneLive, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
+    Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneSwap, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
     /// Only in the hidden test mode.
     TuneTry { shot: crate::tune::Shot, id: String, exe: String, ai: bool },
     DeleteReport { id: String }, DeleteClip { path: String },
@@ -74,7 +74,7 @@ impl Core {
     pub fn overlay_visible(&self) -> bool { self.now() < self.preview.load(Relaxed) || self.overlay_on.load(Relaxed) && self.game_front.load(Relaxed) }
     fn show_card(&self) { *self.card_seen.lock().unwrap() = None; }
     /// The tuning card, while the game is in front and nobody hid it.
-    pub fn card(&self, hide: bool) -> Option<crate::tuner::Card> {
+    pub fn card(&self, own: &[&str]) -> Option<crate::tuner::Card> {
         use crate::tuner::Stage;
         if !self.game_front.load(Relaxed) { return None; }
         let l = self.live.read().unwrap();
@@ -84,7 +84,7 @@ impl Core {
         // Good news leaves by itself; a hidden card has an old date.
         let end = match l.tune.stage { Stage::Done if !l.tune.worse => 90, Stage::Failed => 20, _ => 1800 };
         if since.elapsed().as_secs() >= end { return None; }
-        crate::tuner::card(&l.tune, &self.cfg.read().unwrap().key_tune, hide)
+        crate::tuner::card(&l.tune, &self.cfg.read().unwrap().key_tune, own)
     }
     pub fn flash(&self) -> Option<(String, bool)> { let mut f = self.flash.lock().unwrap(); if f.as_ref().is_some_and(|f| f.2 < Instant::now()) { *f = None; } f.as_ref().map(|f| (f.0.clone(), f.1)) }
     /// Shows a message on the screen itself, for things done by hotkey during a game.
@@ -179,10 +179,10 @@ impl Core {
             Cmd::TuneApply => self.tune_restart(crate::tuner::Restart::Apply)?,
             Cmd::TuneBack => self.tune_restart(crate::tuner::Restart::Back)?,
             Cmd::TuneRestart => self.tune_restart(crate::tuner::Restart::Plain)?,
-            Cmd::TuneLive => { let back = self.live.read().unwrap().tune.stage != crate::tuner::Stage::Plan; self.tune_live(back)? }
+            Cmd::TuneSwap => { self.show_card(); if let Err(e) = self.tune_swap() { self.say_on_screen(e.clone(), false); return Err(e); } }
             Cmd::TuneKey => {
                 // Without the card in view the key does the plain thing: measure.
-                let (seen, t) = (self.card(false).is_some(), self.live.read().unwrap().tune.clone());
+                let (seen, t) = (self.card(&[]).is_some(), self.live.read().unwrap().tune.clone());
                 self.show_card();
                 if let Err(e) = if seen || t.stage.busy() { self.tune_key() } else { self.tune(t.ai) } { self.say_on_screen(e.clone(), false); return Err(e); } }
             Cmd::TuneHide => { let t = self.live.read().unwrap().tune.clone(); *self.card_seen.lock().unwrap() = Some((t.stage, t.round, Instant::now() - Duration::from_secs(3600))); self.post(MSG_FLASH); }
@@ -472,6 +472,7 @@ impl Core {
                         // Looked at again only once that has moved on.
                         thread::sleep(Duration::from_millis(100));
                     }
+                    self.tune_watch();
                     let mut l = self.live.write().unwrap();
                     if let Some(s) = left { l.tune.left = s; }
                     l.alert = if !cfg.alerts { None } else if hw.cpu_temp.is_some_and(|t| t >= cfg.cpu_alert) { Some(format!("CPU is hot: {:.0}°C", hw.cpu_temp.unwrap())) }

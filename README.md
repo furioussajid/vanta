@@ -14,7 +14,7 @@ It waits in the tray and uses next to nothing while it does: about 3 MB of memor
 - **Play time history.** Adds up hours from Steam, GOG Galaxy, Epic (after you sign in there) and Vanta itself.
 - **Overlay.** FPS, 1 % low, processor and graphics load, temperatures, input delay and ping. Three styles, any corner.
 - **Benchmarks and reports.** Records each session and tells you what holds your FPS back.
-- **Tune a game.** Measures 45 seconds of play, finds what holds the game back and picks the graphics settings that look best at a steady speed on your PC. For known games Vanta changes the settings file itself, after you agree, and can undo it. For others it lists what to set in the game's menu. In Crimson Desert, Vanta sets the values in the game's own menu while you play, without a restart and without AI. A card over the game shows the changes and the key to press. Tuning goes on in rounds until the game holds your screen's speed or going lower would cost the good looks. If the game gets slower, Vanta says so and offers the old settings back. **Tune with AI** also reads player guides and asks Gemini or ChatGPT.
+- **Tune a game.** Measures 45 seconds of play, finds what holds the game back and picks the graphics settings that look best at a steady speed on your PC. A list over the game shows what to set in the game's own menu. For known games Vanta ticks off what you have set, or changes the settings file itself and restarts the game, after you agree. It can undo that. Tuning goes on in rounds until the game holds your screen's speed or going lower would cost the good looks. If the game gets slower, Vanta says so and offers the old settings back. **Tune with AI** also reads player guides and asks Gemini or ChatGPT.
 - **Instant replay.** One key saves the last 30 seconds, with your microphone in a separate file.
 - **Help beside the game.** Ask Gemini (with your own free key), ChatGPT or YouTube in a slim panel. Vanta can add a screenshot of the game.
 - **Phone remote.** Control gaming mode, media, the mouse and apps from your phone's browser on the same Wi-Fi. Nothing to install on the phone.
@@ -63,6 +63,7 @@ To remove Vanta, open Windows Settings, Apps. Settings, reports and clips are ke
 | Key | Action |
 | --- | --- |
 | Alt+F7 | Tune the running game, then the next step shown on the card |
+| Alt+F5 | While the tuning card offers it: let Vanta change the settings file and restart the game |
 | Alt+F6 | Hide the tuning card |
 | Alt+F8 | Start or stop a benchmark |
 | Alt+F9 | Show or hide the overlay |

@@ -122,7 +122,7 @@ pub fn run(background: bool) {
         let mut keys = None;
         hotkeys(&core, &mut keys);
         let mut overlay = Overlay::new();
-        let mut hiding = false;
+        let (mut own, mut wanted): (Vec<&'static str>, Vec<&'static str>) = (vec![], vec![]);
         let mut phone = None;
         let sync_phone = |core: &Arc<Core>, phone: &mut Option<(u16, Arc<tiny_http::Server>)>| {
             let c = core.config();
@@ -140,18 +140,21 @@ pub fn run(background: bool) {
             match m.message {
                 WM_TIMER | MSG_FLASH if m.hwnd.is_null() => if let Some(o) = &mut overlay {
                     let (v, note) = (core.overlay_visible(), core.flash());
-                    // The key that hides the card belongs to Vanta only while there is a card.
-                    let mut card = core.card(hiding);
-                    if card.is_some() != hiding {
-                        hiding = card.is_some() && win::parse_hotkey(crate::tuner::HIDE).is_some_and(|(m, k)| RegisterHotKey(null_mut(), 6, m, k) != 0);
-                        if !hiding { UnregisterHotKey(null_mut(), 6); }
-                        card = core.card(hiding);
+                    // The keys on the card belong to Vanta only while the card is there.
+                    let mut card = core.card(&own);
+                    let now: Vec<_> = card.iter().flat_map(|c| c.more.iter().map(|k| k.0)).collect();
+                    if now != wanted {
+                        let id = |k: &str| if k == crate::tuner::HIDE { 6 } else { 7 };
+                        for k in own.drain(..) { UnregisterHotKey(null_mut(), id(k)); }
+                        own = now.iter().copied().filter(|k| win::parse_hotkey(k).is_some_and(|(m, v)| RegisterHotKey(null_mut(), id(k), m, v) != 0)).collect();
+                        wanted = now;
+                        card = core.card(&own);
                     }
                     if !v && note.is_none() && card.is_none() && !o.busy() { continue; }
                     let (c, l) = (core.cfg.read().unwrap().clone(), core.live.read().unwrap().clone());
                     o.update(&c, &l, v, note, card);
                 },
-                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, 4 => Cmd::Bench, 6 => Cmd::TuneHide, _ => Cmd::TuneKey }),
+                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, 4 => Cmd::Bench, 6 => Cmd::TuneHide, 7 => Cmd::TuneSwap, _ => Cmd::TuneKey }),
                 MSG_CONFIG if m.hwnd.is_null() => { hotkeys(&core, &mut keys); sync_phone(&core, &mut phone); }
                 MSG_QUIT if m.hwnd.is_null() => break,
                 x => { if x == restarted { Shell_NotifyIconW(NIM_ADD, &n); } TranslateMessage(&m); DispatchMessageW(&m); }

@@ -205,6 +205,7 @@ pub fn draw_note(c: &Config, text: &str, good: bool, font: &Font, bold: &Font) -
     cv.px
 }
 
+const SET: Rgb = [92, 224, 150];
 /// The tuning card: what changes, and the key for the next step.
 pub fn draw_card(c: &Config, d: &Card, font: &Font, bold: &Font) -> Pixmap {
     let (k, s) = (look(c), c.overlay_scale);
@@ -229,10 +230,18 @@ pub fn draw_card(c: &Config, d: &Card, font: &Font, bold: &Font) -> Pixmap {
     if let Some(p) = rounded(pw, ph, 12.0 * s) { cv.px.fill_path(&p, &paint([k.bg[0], k.bg[1], k.bg[2], 235]), FillRule::Winding, Transform::identity(), None); }
     cv.text(&d.title, x0, 35.0, 27.0, true, k.accent);
     let mut y = 48.0;
-    for r in &d.rows {
+    for (i, r) in d.rows.iter().enumerate() {
+        let set = d.done.get(i) == Some(&true);
+        if set {
+            let mut p = PathBuilder::new();
+            p.move_to(5.0 * s, (y + 13.0) * s);
+            p.line_to(9.0 * s, (y + 17.5) * s);
+            p.line_to(16.0 * s, (y + 8.0) * s);
+            if let Some(p) = p.finish() { cv.px.stroke_path(&p, &paint([SET[0], SET[1], SET[2], 255]), &Stroke { width: 2.4 * s, line_join: LineJoin::Round, ..Default::default() }, Transform::identity(), None); }
+        }
         cv.text(&r[0], x0, y + 19.0, 17.0, false, k.dim);
         cv.text(&r[1], xb, y + 19.0, 17.0, false, k.dim);
-        cv.text(&r[2], xc, y + 19.0, 19.0, true, k.text);
+        cv.text(&r[2], xc, y + 19.0, 19.0, true, if set { SET } else { k.text });
         y += 26.0;
     }
     if !d.rows.is_empty() { y += 12.0; }
@@ -249,7 +258,7 @@ pub fn draw_card(c: &Config, d: &Card, font: &Font, bold: &Font) -> Pixmap {
 }
 /// The same card as plain lines, for games that only RTSS can draw over.
 fn card_text(d: &Card) -> String {
-    let rows = d.rows.iter().map(|r| format!("{}: {}", r[0], r[2]));
+    let rows = d.rows.iter().enumerate().map(|(i, r)| format!("{}: {}{}", r[0], r[2], if d.done.get(i) == Some(&true) { " (set)" } else { "" }));
     [d.title.clone()].into_iter().chain(rows).chain((!d.note.is_empty()).then(|| d.note.clone())).chain(d.keys.iter().map(|k| format!("[{}] {}", k.0, k.1))).collect::<Vec<_>>().join("\n")
 }
 
@@ -412,10 +421,10 @@ mod tests {
         use crate::{tune::{Change, Shot}, tuner::{Stage, Tuning, card}};
         let ch = |a: &str, b: &str, c: &str| Change { name: a.into(), from: b.into(), to: c.into(), ..Default::default() };
         let s = |fps| Some(Shot { fps, ..Default::default() });
-        let t = Tuning { stage: Stage::Plan, live: true, expect: 71.0, before: s(57.0), changes: vec![ch("DLSS version", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.0"), ch("Lighting", "Cinematic", "High"), ch("Shadows", "Medium", "Low")], ..Default::default() };
+        let t = Tuning { stage: Stage::Plan, auto: true, done: vec![true, false, false], expect: 71.0, before: s(57.0), changes: vec![ch("Video > Upscale Mode", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.0"), ch("Graphics > Lighting Quality", "Cinematic", "High"), ch("Graphics > Shadow Quality", "Medium", "Low")], ..Default::default() };
         for (n, t) in [("plan", t.clone()), ("worse", Tuning { stage: Stage::Done, worse: true, after: s(50.0), note: "Slower than before. Put the old settings back, or measure again if this was a heavier place than before.".into(), ..t.clone() }), ("again", Tuning { stage: Stage::Again, note: "3 set.".into(), ..t })] {
-            let d = card(&t, "Alt+F7", true).unwrap();
-            assert_eq!(d.keys.len(), 2);
+            let d = card(&t, "Alt+F7", &["Alt+F6", "Alt+F5"]).unwrap();
+            assert_eq!(d.keys.len(), if n == "again" { 2 } else { 3 });
             let p = draw_card(&Config::default(), &d, &f, &b);
             assert!(p.width() > 300 && p.height() > 100);
             if let Ok(d) = std::env::var("VANTA_SHOTS") { p.save_png(format!("{d}/card_{n}.png")).unwrap(); }

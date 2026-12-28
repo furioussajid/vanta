@@ -26,13 +26,13 @@ fn numbers(ui: &mut Ui, t: &Skin, a: Option<&Shot>, b: Option<&Shot>, target: f3
 
 fn row(ui: &mut Ui, t: &Skin, name: &str, from: &str, to: &str, why: &str, up: Option<bool>) {
     ui.horizontal(|ui| {
-        cell(ui, 230.0, RichText::new(name).font(bold(17.0)));
+        cell(ui, 290.0, RichText::new(name).font(bold(17.0)));
         if !from.is_empty() { cell(ui, 130.0, RichText::new(from).color(t.dim)); }
         cell(ui, 170.0, RichText::new(to).font(bold(17.0)).color(match up { Some(true) => GOOD, _ => t.accent }));
         ui.add(Label::new(RichText::new(why).color(t.dim).size(14.0)).truncate());
     });
 }
-fn changes(ui: &mut Ui, t: &Skin, all: &[Change]) { for c in all { row(ui, t, &c.name, &c.from, &c.to, &c.why, None); } }
+fn changes(ui: &mut Ui, t: &Skin, all: &[Change], done: &[bool]) { for (i, c) in all.iter().enumerate() { let set = done.get(i) == Some(&true); row(ui, t, if c.menu.is_empty() { &c.name } else { &c.menu }, if set { "Set" } else { &c.from }, &c.to, &c.why, set.then_some(true)); } }
 fn tips(ui: &mut Ui, t: &Skin, all: &[Tip]) { for c in all { row(ui, t, &c.name, "", &c.value, &c.why, None); } }
 
 impl App {
@@ -58,11 +58,6 @@ impl App {
             }); }
             Stage::Think => { t.card(ui, |ui| { t.title(ui, if s.ai { "Reading guides and asking Gemini" } else { "Choosing settings" }); numbers(ui, t, s.before.as_ref(), None, 0.0); if s.ai { t.dim(ui, "This usually takes under a minute. You can keep playing."); } }); }
             Stage::Plan => self.tune_plan(ui, t, &s),
-            Stage::Setting => { t.card(ui, |ui| {
-                t.title(ui, "Setting the game's menu");
-                t.dim(ui, "Switch to the game now and let go of the mouse and keys. Vanta reads the menu, sets each value and stops if you leave the game.");
-                if ui.button("Stop").clicked() { self.cmd(Cmd::TuneStop); }
-            }); }
             Stage::Closing | Stage::Starting => { t.card(ui, |ui| {
                 t.title(ui, if s.stage == Stage::Closing { "Waiting for the game to close" } else { "Starting the game again" });
                 t.dim(ui, if s.stage == Stage::Closing { "If it is still open, save and quit it yourself. Vanta never forces it and goes on as soon as it is closed." } else { "This can take a minute." });
@@ -75,8 +70,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui.add_enabled_ui(d.live.game.is_some(), |ui| t.primary(ui, "Measure again")).inner.clicked() { self.cmd(Cmd::Tune { ai: s.ai }); }
                     if ui.button("Skip this").clicked() { self.cmd(Cmd::TuneStop); }
-                    if s.live && ui.button("Undo in the game").on_hover_text("Switch to the game within a minute").clicked() { self.cmd(Cmd::TuneLive); }
-                    if s.auto && !s.live && ui.button("Undo and restart").on_hover_text("Closes the game, puts the old settings back and starts it again").clicked() { self.cmd(Cmd::TuneBack); }
+                    if s.auto && ui.button("Undo and restart").on_hover_text("Closes the game, puts the old settings back and starts it again").clicked() { self.cmd(Cmd::TuneBack); }
                 });
             }); }
             Stage::Done => {
@@ -84,11 +78,10 @@ impl App {
                     t.title(ui, &if s.worse { format!("{} got slower", s.game) } else { format!("{} is tuned", s.game) });
                     numbers(ui, t, s.before.as_ref(), s.after.as_ref(), s.target);
                     if !s.note.is_empty() { ui.add_space(4.0); ui.label(if s.worse { RichText::new(&s.note).color(WARM) } else { RichText::new(&s.note) }); }
-                    if s.worse && s.auto && !s.live { t.dim(ui, "Save in your game first. Vanta closes it and starts it again."); }
+                    if s.worse && s.auto { t.dim(ui, "Save in your game first. Vanta closes it and starts it again."); }
                     ui.horizontal(|ui| {
                         if s.worse {
-                            if s.live && t.primary(ui, "Put old settings back in the game").on_hover_text("Switch to the game within a minute").clicked() { self.cmd(Cmd::TuneLive); }
-                            if s.auto && !s.live && t.primary(ui, "Put old settings back and restart").clicked() { self.cmd(Cmd::TuneBack); }
+                            if s.auto && t.primary(ui, "Put old settings back and restart").clicked() { self.cmd(Cmd::TuneBack); }
                             if ui.button("Measure again").clicked() { self.cmd(Cmd::TuneReady); }
                             if ui.button(if s.auto { "Keep the new ones" } else { "Finish" }).clicked() { self.cmd(Cmd::TuneStop); }
                             return;
@@ -122,35 +115,29 @@ impl App {
             t.dim(ui, "Tune with AI sends the game's name, its graphics settings, your FPS and the names of your graphics card and processor to Google.");
         });
         t.section(ui, "How it works", "", |ui| {
-            t.dim(ui, "Crimson Desert: Vanta sets the values in the game's own menu while it runs. It reads the menu on the screen, without AI. No restart.");
-            t.dim(ui, "Other known games: Vanta writes the settings file itself. The game must close for that, because games read this file only when they start. A copy of the old file is kept, and Undo brings the old settings back.");
-            t.dim(ui, "Other games and games with anti-cheat: Vanta lists what to set in the game's own menu, with a button to restart the game if it asks for that. Then it measures again. You can go on round after round, until the game holds your screen's speed with a good 1% low. Settings never go below the point where the game starts to look bad. If the game got slower, Vanta says so and offers the way back.");
+            t.dim(ui, "A list over the game shows what to set in the game's own menu. Vanta never clicks in the game. For known games it reads the settings file and ticks off what you have set.");
+            t.dim(ui, "Known games: Vanta can also write the settings file itself. The game must restart for that, because games read this file only when they start. A copy of the old file is kept, and Undo brings the old settings back.");
+            t.dim(ui, "Other games and games with anti-cheat: you get the list only. After setting it, measure again. You can go on round after round, until the game holds your screen's speed with a good 1% low. Settings never go below the point where the game starts to look bad. If the game got slower, Vanta says so and offers the way back.");
         });
     }
 
     fn tune_plan(&mut self, ui: &mut Ui, t: &Skin, s: &Tuning) {
         t.card(ui, |ui| {
-            t.title(ui, &if s.auto { format!("Suggested for {}", s.game) } else { format!("Set these in {}", s.game) });
+            t.title(ui, &format!("Set these in {}", s.game));
             numbers(ui, t, s.before.as_ref(), s.after.as_ref(), s.target);
             if !s.note.is_empty() { ui.add_space(4.0); ui.label(&s.note); }
             ui.add_space(8.0);
-            changes(ui, t, &s.changes);
+            changes(ui, t, &s.changes, &s.done);
             if !s.tips.is_empty() {
-                if s.auto { ui.add_space(8.0); ui.label(RichText::new("Set these yourself in the game's menu").font(bold(17.0))); }
                 tips(ui, t, &s.tips);
             }
             ui.add_space(10.0);
-            if s.live { t.dim(ui, format!("Without a restart: go back to the game and press {}. Vanta opens the game's settings and sets them there. The game must be in English.", if self.cfg.key_tune.is_empty() { "the button below first" } else { &self.cfg.key_tune })); }
-            else if s.auto { ui.label(RichText::new("Save in your game first. Vanta then closes it, changes the settings and starts it again.").color(WARM)); }
+            t.dim(ui, format!("Set them in the game's menu, go back to playing, then {}. The same list is shown over the game.", if self.cfg.key_tune.is_empty() { "measure again here".into() } else { format!("press {}", self.cfg.key_tune) }));
+            if s.auto { ui.label(RichText::new("Or let Vanta do it: save in your game first. Vanta closes it, changes the settings file and starts it again.").color(WARM)); }
             ui.horizontal(|ui| {
-                if s.live {
-                    if t.primary(ui, "Set them in the game").on_hover_text("Switch to the game within a minute").clicked() { self.cmd(Cmd::TuneLive); }
-                    if s.auto && ui.button("Change the file and restart").on_hover_text("Save in your game first. Vanta closes it, changes the settings file and starts it again.").clicked() { self.cmd(Cmd::TuneApply); }
-                    if ui.button("I set them. Measure again").clicked() { self.cmd(Cmd::TuneReady); }
-                }
-                else if s.auto { if t.primary(ui, "I saved. Apply and restart").clicked() { self.cmd(Cmd::TuneApply); } }
-                else if t.primary(ui, "I set them. Measure again").clicked() { self.cmd(Cmd::TuneReady); }
-                if !s.auto && !s.live && ui.button("Restart the game").on_hover_text("For games that use new settings only after a restart. Save first.").clicked() { self.cmd(Cmd::TuneRestart); }
+                if t.primary(ui, "I set them. Measure again").clicked() { self.cmd(Cmd::TuneReady); }
+                if s.auto { if ui.button("I saved. Set them and restart").clicked() { self.cmd(Cmd::TuneApply); } }
+                else if ui.button("Restart the game").on_hover_text("For games that use new settings only after a restart. Save first.").clicked() { self.cmd(Cmd::TuneRestart); }
                 if ui.button("Cancel").clicked() { self.cmd(Cmd::TuneStop); }
             });
         });
