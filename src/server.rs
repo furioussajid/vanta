@@ -114,7 +114,7 @@ mod tests {
     use super::*;
     #[test]
     fn phone_cannot_change_settings_or_delete() {
-        for c in [Cmd::DeleteClip { path: "x".into() }, Cmd::SetKey { key: "x".into() }, Cmd::Quit, Cmd::Setup, Cmd::NewPhoneCode, Cmd::DeleteReport { id: "1".into() }, Cmd::Tune { ai: false }, Cmd::TuneApply, Cmd::TuneUndo { id: "1".into() }, Cmd::TuneAnswer { text: "{}".into() }] { assert!(!phone_allows(&c), "{c:?}"); }
+        for c in [Cmd::DeleteClip { path: "x".into() }, Cmd::SetKey { key: "x".into() }, Cmd::Quit, Cmd::Setup, Cmd::NewPhoneCode, Cmd::DeleteReport { id: "1".into() }, Cmd::Tune { ai: false }, Cmd::TuneApply, Cmd::TuneBack, Cmd::TuneRestart, Cmd::TuneUndo { id: "1".into() }, Cmd::TuneAnswer { text: "{}".into() }] { assert!(!phone_allows(&c), "{c:?}"); }
         assert!(phone_allows(&Cmd::SaveReplay));
     }
 }

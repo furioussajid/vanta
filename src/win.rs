@@ -376,6 +376,26 @@ pub fn encrypt(s: &str) -> String {
     use base64::prelude::*;
     dpapi(s.as_bytes(), true).map(|b| BASE64_STANDARD.encode(b)).unwrap_or_default()
 }
+/// Goes up each time something is copied.
+pub fn clipboard_count() -> u32 { unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() } }
+/// Text on the clipboard, if it is text.
+pub fn clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 { return None; }
+        let m = GetClipboardData(CF_UNICODETEXT);
+        let p = if m.is_null() { null() } else { GlobalLock(m) as *const u16 };
+        let text = (!p.is_null()).then(|| {
+            let s = std::slice::from_raw_parts(p, GlobalSize(m) / 2);
+            let t = String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]);
+            GlobalUnlock(m);
+            t
+        });
+        CloseClipboard();
+        text
+    }
+}
 /// Puts a JPEG or PNG on the clipboard as a picture.
 pub fn copy_picture(file: &[u8]) -> bool {
     use windows_sys::Win32::{Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER}, System::{DataExchange::*, Memory::*}};

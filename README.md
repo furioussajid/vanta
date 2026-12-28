@@ -14,7 +14,7 @@ It waits in the tray and uses next to nothing while it does: about 3 MB of memor
 - **Play time history.** Adds up hours from Steam, GOG Galaxy, Epic (after you sign in there) and Vanta itself.
 - **Overlay.** FPS, 1 % low, processor and graphics load, temperatures, input delay and ping. Three styles, any corner.
 - **Benchmarks and reports.** Records each session and tells you what holds your FPS back.
-- **Tune a game.** Measures 45 seconds of play, finds what holds the game back and picks the graphics settings that look best at a steady speed on your PC. For known games Vanta changes the settings file itself, after you agree, and can undo it. For others it lists what to set in the game's menu. **Tune with AI** also reads player guides and asks Gemini or ChatGPT.
+- **Tune a game.** Measures 45 seconds of play, finds what holds the game back and picks the graphics settings that look best at a steady speed on your PC. For known games Vanta changes the settings file itself, after you agree, and can undo it. For others it lists what to set in the game's menu. If the game gets slower, Vanta says so and puts the old settings back. **Tune with AI** also reads player guides and asks Gemini or ChatGPT.
 - **Instant replay.** One key saves the last 30 seconds, with your microphone in a separate file.
 - **Help beside the game.** Ask Gemini (with your own free key), ChatGPT or YouTube in a slim panel. Vanta can add a screenshot of the game.
 - **Phone remote.** Control gaming mode, media, the mouse and apps from your phone's browser on the same Wi-Fi. Nothing to install on the phone.
@@ -54,7 +54,7 @@ To remove Vanta, open Windows Settings, Apps. Settings, reports and clips are ke
 ### Good to know
 
 - For AMD and Intel cards, Vanta reads load and video memory from Windows. For their temperature and clock speed, keep MSI Afterburner running. Only NVIDIA cards have been tested.
-- Tuning changes the settings file of Red Dead Redemption 2, GTA V (both versions), Sekiro, The Witcher 3 and many Unreal Engine games. Other games, and most games with anti-cheat, get a list to set by hand.
+- Tuning changes the settings file of Crimson Desert, Red Dead Redemption 2, GTA V (both versions), Sekiro, The Witcher 3 and many Unreal Engine games. Other games, and most games with anti-cheat, get a list to set by hand.
 - The best settings are the best for the scene that was measured. A heavier place in the game can run slower.
 - Vanta has been tested on one Windows 10 PC with an NVIDIA card so far. Reports from other computers are welcome under [Issues](../../issues).
 

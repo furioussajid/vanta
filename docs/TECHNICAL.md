@@ -66,4 +66,6 @@ The window does not use OpenGL or any other graphics card drawing, because those
 - An AI can only choose from the ladders. Any other value it names is dropped, or shown as advice for the game's menu.
 - Free Gemini keys may not search the web, so Vanta reads up to three guides from Steam and sends them along. Keys with billing search by themselves.
 - To add a game, write a function like `sekiro` and add its program name to `profile`. Only list values that the game itself writes.
+- When the game is too slow, neither the rules nor an AI answer may raise a setting. Advice for unknown games says "or lower", because Vanta cannot see the present values. A second measurement that is more than 4 % slower ends in "got slower", with a button that restores the old file and restarts the game.
+- `--tune-panel` opens ChatGPT with the question. While it is open, it looks at newly copied text, takes it over if it has the form of an answer, and closes itself.
 - The test `real_tune_files` reads the games on your PC without changing them: `cargo test real_tune -- --ignored --nocapture`. Set `VANTA_EXE` to add program files, separated by `;`.

@@ -40,7 +40,18 @@ impl Doc {
     }
 
     fn find(&self, group: &str, key: &str) -> Option<Range<usize>> {
-        if self.xml { self.find_xml(group, key) } else { self.find_ini(group, key) }
+        if let Some(a) = group.strip_prefix('@') { self.find_named(a, key) } else if self.xml { self.find_xml(group, key) } else { self.find_ini(group, key) }
+    }
+    /// Finds attribute `attr` of the one element with `Name="name"`, or of the `<name` element itself.
+    fn find_named(&self, attr: &str, name: &str) -> Option<Range<usize>> {
+        let mark = if name.starts_with('<') { format!("{name} ") } else { format!(" Name=\"{name}\"") };
+        let i = self.text.find(&mark)?;
+        // Two of them would leave it open which one counts.
+        if self.text[i + mark.len()..].contains(&mark) { return None; }
+        let from = self.text[..=i].rfind('<')?;
+        let tag = &self.text[from..from + self.text[from..].find('>')?];
+        let a = from + tag.find(&format!(" {attr}=\""))? + attr.len() + 3;
+        Some(a..a + self.text[a..].find('"')?)
     }
     fn find_ini(&self, group: &str, key: &str) -> Option<Range<usize>> {
         let (mut at, mut inside) = (0, group.is_empty());
@@ -270,6 +281,27 @@ fn unreal(doc: Doc) -> Option<Profile> {
     Some(Profile { title: "Unreal Engine", ladders: l, limiter, cap: None, also: vec![], safe: false, menu_upscaler: true, doc })
 }
 
+/// Crimson Desert writes every quality level by name. The names are the ones in its own program file.
+fn crimson(doc: Doc) -> Profile {
+    use Kind::*;
+    let mut l = vec![];
+    for (k, a, name, kind) in [("_textureQualityLevelSelect", "@_select", "Textures", Textures), ("_lightingQualityLevelSelect", "@_select", "Lighting", Light), ("_shadowQualityLevelSelect", "@_select", "Shadows", Shadows),
+        ("_reflectionQualityLevelSelect", "@_select", "Reflections", Reflections), ("_volumetricFogQualityLevelSelect", "@_select", "Volumetric fog", Fog), ("_foliageDensityLevelSelect", "@_select", "Foliage", Plants), ("_modelQualityLevelSelect", "@_select", "Models", Distance),
+        ("_waterQualityLevelSelect", "@_select", "Water", Water), ("_effectQualityLevelSelect", "@_select", "Effects", Effects), ("_simulationQualityLevelSelect", "@_select", "Simulation", Effects), ("_postProcessingQualityLevelSelect", "@_value", "Post effects", Post)] {
+        let names = ["Minimum", "Low", "Medium", "High", "Ultra", "Cinematic", "Maximum"];
+        // The very top is offered only where it is already in use, as a way down.
+        let top = if doc.get(a, k) == Some("Maximum") { 7 } else { 6 };
+        l.extend(Ladder::new(&doc, k, name, kind, 2, names[..top].iter().map(|n| step(n, &[(a, k, n)])).collect()));
+    }
+    let listed = |v: &str| doc.text.contains(&format!("_mode=\"{v}\""));
+    let sharp = [("Performance", "50%"), ("Balanced", "59%"), ("Quality", "67%"), ("Full resolution", "AA")];
+    let up = Ladder::new(&doc, "_upscaleResolution", "Upscaling", Upscale, 0, sharp.iter().filter(|s| listed(s.1)).map(|(n, v)| step(n, &[("@_select", "_upscaleResolution", v)])).collect());
+    let menu_upscaler = up.is_none();
+    l.extend(up);
+    let also = vec![("@_selectPreset".into(), "<EngineOptionSave".into(), "Custom".into())];
+    Profile { title: "Crimson Desert", ladders: l, limiter: None, cap: None, also, safe: true, menu_upscaler, doc }
+}
+
 /// The Documents folder, wherever the user or OneDrive moved it.
 fn documents() -> PathBuf {
     win::reg_string(false, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Personal").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Documents"))
@@ -286,6 +318,7 @@ pub fn profile(exe: &str, dlss: bool) -> Option<Profile> {
         "rdr2.exe" => Doc::open(&rock.join(r"Red Dead Redemption 2\Settings\system.xml")).map(red_dead),
         "gta5_enhanced.exe" => Doc::open(&rock.join(r"GTAV Enhanced\settings.xml")).map(gta),
         "gta5.exe" => Doc::open(&rock.join(r"GTA V\settings.xml")).map(gta),
+        "crimsondesert.exe" => Doc::open(&env("LOCALAPPDATA").join(r"Pearl Abyss\CD\save\user_engine_option_save.xml")).map(crimson),
         "sekiro.exe" => Doc::open(&env("APPDATA").join(r"Sekiro\GraphicsConfig.xml")).map(sekiro),
         "witcher3.exe" => {
             let f = if exe.to_lowercase().contains("x64_dx12") { "dx12user.settings" } else { "user.settings" };
@@ -497,19 +530,20 @@ pub fn join(old: Vec<Change>, new: Vec<Change>) -> Vec<Change> {
     all
 }
 
-/// Advice for a game whose settings Vanta does not change itself.
+/// Advice for a game whose settings Vanta does not change itself. Vanta cannot see what is set now,
+/// so when a game is too slow, no advice may read as a reason to raise something.
 pub fn guide(s: &Shot, target: f32, dlss: bool) -> Vec<Tip> {
     let tip = |n: &str, v: &str, w: &str| Tip { name: n.into(), value: v.into(), why: w.into() };
     let up = if dlss { "DLSS" } else { "FSR or XeSS" };
     match need(s, target) {
         Need::Card(n) if n > 1.03 => {
-            let mut t = vec![tip("Ray tracing", "Off", "Very heavy for its effect"), tip(up, if n > 1.45 { "Balanced" } else { "Quality" }, "Large gain, small loss of sharpness"), tip("Shadows", if n > 1.3 { "Medium" } else { "High" }, "Heavy, hard to notice while playing"),
-                tip("Volumetric fog or clouds", "Medium", "Heavy, hard to tell apart"), tip("Reflections", "Medium", "Heavy, seen only in some places")];
-            if n > 1.2 { t.push(tip("Global illumination", "Medium", "Heavy in newer games")); t.push(tip("Ambient occlusion", "Medium", "Some gain")); }
+            let mut t = vec![tip("Ray tracing", "Off", "Very heavy for its effect"), tip(up, if n > 1.45 { "Balanced or faster" } else { "Quality or faster" }, "Large gain, small loss of sharpness"), tip("Shadows", if n > 1.3 { "Medium or lower" } else { "High or lower" }, "Heavy, hard to notice while playing"),
+                tip("Volumetric fog or clouds", "Medium or lower", "Heavy, hard to tell apart"), tip("Reflections", "Medium or lower", "Heavy, seen only in some places")];
+            if n > 1.2 { t.push(tip("Global illumination", "Medium or lower", "Heavy in newer games")); t.push(tip("Ambient occlusion", "Medium or lower", "Some gain")); }
             if n > 1.9 { t.push(tip("Overall preset", "Low", "The gap is large")); }
             t
         }
-        Need::Processor(_) => vec![tip("Crowds, traffic or population", "Low or medium", "Work for the processor"), tip("View or draw distance", "Medium", "Work for the processor"), tip("Physics and simulation", "Medium", "Work for the processor"), tip("Shadows", "Medium", "Also work for the processor"), tip("Ray tracing", "Off", "Also heavy for the processor")],
+        Need::Processor(_) => vec![tip("Crowds, traffic or population", "Low or medium", "Work for the processor"), tip("View or draw distance", "Medium or lower", "Work for the processor"), tip("Physics and simulation", "Medium or lower", "Work for the processor"), tip("Shadows", "Medium or lower", "Also work for the processor"), tip("Ray tracing", "Off", "Also heavy for the processor")],
         Need::Card(n) if n < 0.9 => vec![tip(up, if n < 0.75 { "Off, or DLAA" } else { "Quality" }, "There is speed to spare for a sharper picture"), tip("Textures", "Highest that fits your video memory", "Costs almost no speed"), tip("Shadows", "One step higher", "There is speed to spare"), tip("Reflections and lighting", "One step higher", "There is speed to spare")],
         _ => vec![],
     }
@@ -556,6 +590,23 @@ mod tests {
     fn custom_values_are_left_alone() {
         let p = red_dead(doc("d.xml", RDR.as_bytes()));
         assert_eq!(p.ladders.iter().map(|l| (l.name.as_str(), l.at)).collect::<Vec<_>>(), [("Shadows", 3), ("Reflections", 2), ("Reflection smoothing", 1)]);
+    }
+    const CRIMSON: &str = "<EngineOptionSave ReflectObjectXMLDataVersion=\"9\" _selectPreset=\"High\">\n\t<EnumSelectResolutionScale Name=\"_upscaleResolution\" _select=\"59%\">\n\t\t<E _mode=\"67%\"/><E _mode=\"59%\"/><E _mode=\"50%\"/>\n\t</EnumSelectResolutionScale>\n\t<EnumSelectQualityLevel Name=\"_shadowQualityLevelSelect\" _select=\"Medium\"/>\n\t<EnumSelectQualityLevel Name=\"_lightingQualityLevelSelect\" _select=\"Cinematic\"/>\n\t<EnumSelectQualityLevel Name=\"_waterQualityLevelSelect\"/>\n\t<OptionStringVector Name=\"_postProcessingQualityLevelSelect\" _value=\"Cinematic\"/>\n</EngineOptionSave>\n";
+    #[test]
+    fn crimson_desert_is_read_and_only_lowered_when_slow() {
+        let mut p = crimson(doc("u.xml", CRIMSON.as_bytes()));
+        // Water has no value of its own here, so it is left alone.
+        assert_eq!(p.ladders.iter().map(|l| (l.name.as_str(), l.steps[l.at].label.as_str())).collect::<Vec<_>>(), [("Lighting", "Cinematic"), ("Shadows", "Medium"), ("Post effects", "Cinematic"), ("Upscaling", "Balanced")]);
+        let (at, gain) = choose(&p.ladders, &shot(52.0, Some(99.0)), 75.0, 1.0);
+        assert!(gain > 1.2 && at.iter().zip(&p.ladders).all(|(a, l)| *a <= l.at && *a >= l.floor));
+        assert_eq!(p.extra().len(), 1);
+        assert!(p.doc.set("@_select", "_lightingQualityLevelSelect", "High") && p.doc.set("@_selectPreset", "<EngineOptionSave", "Custom") && p.doc.set("@_value", "_postProcessingQualityLevelSelect", "Low"));
+        assert!(!p.doc.set("@_select", "_waterQualityLevelSelect", "Low") && !p.doc.set("@_select", "_postProcessingQualityLevelSelect", "Low"));
+        assert_eq!(p.doc.text, CRIMSON.replace("_selectPreset=\"High\"", "_selectPreset=\"Custom\"").replace("lightingQualityLevelSelect\" _select=\"Cinematic", "lightingQualityLevelSelect\" _select=\"High").replace("_value=\"Cinematic", "_value=\"Low"));
+    }
+    #[test]
+    fn advice_for_a_slow_game_never_raises() {
+        for f in [30.0, 45.0, 55.0, 65.0] { for t in guide(&shot(f, Some(99.0)), 75.0, true) { assert!(["or lower", "or faster", "Off", "Low"].iter().any(|k| t.value.contains(k)), "{} {}", t.name, t.value); } }
     }
     fn unreal_doc(v: &str) -> Profile { unreal(doc("GameUserSettings.ini", format!("[ScalabilityGroups]\nsg.ResolutionQuality=100\nsg.ViewDistanceQuality={v}\nsg.ShadowQuality={v}\nsg.GlobalIlluminationQuality={v}\nsg.ReflectionQuality={v}\nsg.PostProcessQuality={v}\nsg.TextureQuality={v}\nsg.EffectsQuality={v}\nsg.FoliageQuality={v}\n\n[/Script/Engine.GameUserSettings]\nFrameRateLimit=30.000000\n").as_bytes())).unwrap() }
     fn shot(fps: f32, gpu: Option<f32>) -> Shot { Shot { fps, low1: fps * 0.8, cpu: 40.0, core: 70.0, gpu, vram: Some(5.0), vram_total: Some(12.0) } }
@@ -612,7 +663,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_tune_files() {
-        let mut exes: Vec<String> = ["RDR2.exe", "GTA5_Enhanced.exe", "GTA5.exe", "sekiro.exe"].map(String::from).into();
+        let mut exes: Vec<String> = ["CrimsonDesert.exe", "RDR2.exe", "GTA5_Enhanced.exe", "GTA5.exe", "sekiro.exe"].map(String::from).into();
         exes.extend(std::env::var("VANTA_EXE").into_iter().flat_map(|v| v.split(';').map(String::from).collect::<Vec<_>>()));
         for e in fs::read_dir(env("LOCALAPPDATA")).unwrap().flatten().filter(|e| e.path().join(r"Saved\Config").is_dir()) { exes.push(format!(r"X:\{}\Binaries\Win64\x.exe", e.file_name().to_string_lossy())); }
         for exe in exes {

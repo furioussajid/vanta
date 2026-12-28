@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::{P
 pub enum Cmd {
     Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit, Sync,
     FlushDns, ReconnectWifi, Rescan, Setup, SetKey { key: String }, NewPhoneCode, Usb,
-    Tune { ai: bool }, TuneApply, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
+    Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
     /// Only in the hidden test mode.
     TuneTry { shot: crate::tune::Shot, id: String, exe: String, ai: bool },
     DeleteReport { id: String }, DeleteClip { path: String },
@@ -160,7 +160,9 @@ impl Core {
                 self.notify(if on { "Benchmark started" } else { "Benchmark stopped" });
             }
             Cmd::Tune { ai } => self.tune(ai)?,
-            Cmd::TuneApply => self.tune_apply()?,
+            Cmd::TuneApply => self.tune_restart(crate::tuner::Restart::Apply)?,
+            Cmd::TuneBack => self.tune_restart(crate::tuner::Restart::Back)?,
+            Cmd::TuneRestart => self.tune_restart(crate::tuner::Restart::Plain)?,
             Cmd::TuneReady => self.tune_ready()?,
             Cmd::TuneStop => self.tune_stop()?,
             Cmd::TuneUndo { id } => self.tune_undo(&id)?,

@@ -17,19 +17,20 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;padding:16px;gap:12p
 textarea{width:100%;resize:none;font:inherit;color:var(--t);background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.row label{color:var(--d);flex:1;min-width:150px}
 .go{background:var(--a);color:#06121a;font-weight:600}.go:hover{color:#06121a;filter:brightness(1.1)}.go:disabled{opacity:.5}
+#x{border:1px solid var(--line);color:var(--t);flex:none}#x:hover{background:#c8323c;border-color:#c8323c;color:#fff}body.tune header button:not(#x){display:none}
 .line{border:1px solid var(--line)}input{accent-color:var(--a)}
 </style>
-<header><button id="tAsk" class="on">Ask AI</button><button id="tGpt">ChatGPT</button><button id="tYt">YouTube</button><div id="grip"></div><button id="x" aria-label="Close">✕</button></header>
+<header><button id="tAsk" class="on">Ask AI</button><button id="tGpt">ChatGPT</button><button id="tYt">YouTube</button><div id="grip"></div><button id="x" title="Esc also closes this">Close ✕</button></header>
 <main><div id="log"><div class="hint" id="intro"></div></div><img id="shot" alt="Screenshot of your game" hidden>
 <textarea id="q" rows="3" placeholder="Where are you stuck?" aria-label="Your question"></textarea>
 <div class="row"><label id="sl" hidden><input type="checkbox" id="s" checked> Send this screenshot</label><button class="line" id="yt">Find video</button><button class="go" id="go">Ask</button></div></main>
 <script>
-const K=location.hash.slice(1),$=i=>document.getElementById(i),tell=m=>window.ipc.postMessage(m);let game='',last='';
+const [K,tune]=location.hash.slice(1).split('&'),$=i=>document.getElementById(i),tell=m=>window.ipc.postMessage(m);let game='',last='';
 const api=(p,b)=>fetch(p,{method:b?'POST':'GET',headers:{'X-Vanta':K},body:b&&JSON.stringify(b)});
 const tab=i=>['tAsk','tGpt','tYt'].forEach(t=>$(t).classList.toggle('on',t==i));
 const text=()=>[game,$('q').value.trim()].filter(Boolean).join(' ');
 $('tAsk').onclick=()=>{note('');tab('tAsk');tell('ask')};
-const note=t=>$('grip').textContent=t;
+const note=t=>$('grip').textContent=t||(tune?'Press send, then the copy button under the answer. Vanta takes it over and closes this.':'');note('');if(tune)document.body.className='tune';
 const withShot=()=>!$('sl').hidden&&$('s').checked;
 $('tGpt').onclick=()=>{tab('tGpt');note(withShot()?'Adding your screenshot':'');tell((withShot()?'chatgpt+shot ':'chatgpt ')+(last||$('q').value.trim()?[game,$('q').value.trim()||last].filter(Boolean).join(': '):''))};
 $('tYt').onclick=$('yt').onclick=()=>{note('');tab('tYt');tell('youtube '+text())};
@@ -40,7 +41,7 @@ function add(c,t){const d=document.createElement('div');d.className=c;d.textCont
 async function ask(){const q=$('q').value.trim();if(!q||$('go').disabled)return;last=q;$('intro').hidden=true;add('q',q);const a=add('a hint','Thinking…');$('go').disabled=true;
  try{const r=await(await api('/api/ask',{question:q,screenshot:withShot()})).json();a.className=r.error?'a err':'a';a.textContent=r.error||r.answer;if(r.error){const b=document.createElement('button');b.className='line';b.textContent='Ask ChatGPT instead';b.onclick=()=>$('tGpt').click();b.style.display='block';b.style.marginTop='8px';a.append(b)}if(!r.error)$('q').value=''}
  catch{a.className='a err';a.textContent='Vanta is not running.'}$('go').disabled=false;a.scrollIntoView()}
-(async()=>{const h=await(await api('/api/help')).json();game=h.game||'';document.body.className=h.theme;document.documentElement.style.setProperty('--a',`rgb(${h.accent})`);
+(async()=>{const h=await(await api('/api/help')).json();game=h.game||'';document.body.className=h.theme+(tune?' tune':'');document.documentElement.style.setProperty('--a',`rgb(${h.accent})`);
  $('intro').textContent=h.key?(game?`Ask anything about ${game}.`:'Ask anything about your game.')+(h.hints?' Hints only, no spoilers.':''):'Add a free Gemini key in Settings to ask here. ChatGPT and YouTube work without one.';
  if(h.shot){$('sl').hidden=false;$('shot').src=URL.createObjectURL(await(await api('/api/shot')).blob());$('shot').hidden=false}$('q').focus()})();
 </script></html>

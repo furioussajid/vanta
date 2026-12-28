@@ -5,6 +5,8 @@ use base64::prelude::*;
 use wry::{PageLoadEvent, Rect, WebContext, WebViewBuilder, dpi as wdpi};
 
 const BAR: f64 = 52.0;
+/// Esc closes the panel from inside a web page too, unless the page itself used the key.
+const ESC: &str = "addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.defaultPrevented&&!document.fullscreenElement)window.ipc.postMessage('close')})";
 const ATTACH: &str = include_str!("../web/attach.js");
 
 fn is_chatgpt(url: &str) -> bool { url.starts_with("https://chatgpt.com/") || url == "https://chatgpt.com" }
@@ -18,20 +20,24 @@ pub fn run(tune: bool) {
     }
     let Some(rt) = config::load::<serde_json::Value>("runtime.json") else { return };
     let home = format!("http://127.0.0.1:{}/panel", rt["port"]);
-    let start = format!("{home}#{}", rt["token"].as_str().unwrap_or_default());
+    let start = format!("{home}#{}{}", rt["token"].as_str().unwrap_or_default(), if tune { "&tune" } else { "" });
+    let answer_url = format!("http://127.0.0.1:{}/api/cmd", rt["port"]);
+    let answer_token = rt["token"].as_str().unwrap_or_default().to_string();
 
     let shot_url = format!("http://127.0.0.1:{}/api/shot", rt["port"]);
     let token = rt["token"].as_str().unwrap_or_default().to_string();
     let question = tune.then(|| crate::assistant::agent(5).get(format!("http://127.0.0.1:{}/api/tune-question", rt["port"])).header("X-Vanta", &token).call().ok()?.body_mut().read_to_string().ok()).flatten().filter(|q| !q.is_empty());
     let shot = move || -> Option<Vec<u8>> { let b = crate::assistant::agent(5).get(&shot_url).header("X-Vanta", &token).call().ok()?.body_mut().read_to_vec().ok()?; (!b.is_empty()).then_some(b) };
 
+    // The hidden test mode shows no windows.
+    let hidden = std::env::var_os("VANTA_SNAP").is_some();
     let mut el = EventLoopBuilder::<String>::with_user_event().build();
-    let Ok(window) = WindowBuilder::new().with_title(title).with_inner_size(LogicalSize::new(460.0, 700.0)).with_min_inner_size(LogicalSize::new(340.0, 320.0)).with_decorations(false).with_always_on_top(true).build(&el) else { return };
+    let Ok(window) = WindowBuilder::new().with_title(title).with_inner_size(LogicalSize::new(460.0, 700.0)).with_min_inner_size(LogicalSize::new(340.0, 320.0)).with_decorations(false).with_always_on_top(true).with_visible(!hidden).build(&el) else { return };
     if let Some(m) = window.current_monitor() {
         let (s, w) = (m.size(), window.outer_size());
         window.set_outer_position(PhysicalPosition::new(m.position().x + s.width as i32 - w.width as i32 - 24, m.position().y + (s.height as i32 - w.height as i32) / 2));
     }
-    window.set_focus();
+    if !hidden { window.set_focus(); }
     let mut ctx = WebContext::new(Some(config::data_dir().join("webview")));
     let area = |window: &tao::window::Window, web: bool, bar: bool| {
         let s = window.inner_size().to_logical::<f64>(window.scale_factor());
@@ -50,6 +56,19 @@ pub fn run(tune: bool) {
         .build_as_child(&window);
     let Ok(main) = main else { return };
     let mut web: Option<wry::WebView> = None;
+    if tune {
+        // The copied answer is taken over by itself. Any other text is looked at here and forgotten.
+        let (found, mut seen) = (el.create_proxy(), win::clipboard_count());
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let now = win::clipboard_count();
+            if now == seen { continue; }
+            // Another program may still hold the clipboard, so a failed look is tried again.
+            let Some(text) = win::clipboard_text() else { std::thread::sleep(std::time::Duration::from_millis(400)); if win::clipboard_text().is_none() { seen = now; } continue };
+            seen = now;
+            if crate::tuner::Advice::read(&text).is_ok() && found.send_event(format!("answer {text}")).is_err() { return; }
+        });
+    }
     if let Some(q) = question { let _ = el.create_proxy().send_event(format!("chatgpt {q}")); }
     let mut showing = false;
     el.run_return(|e, _, flow| {
@@ -67,6 +86,10 @@ pub fn run(tune: bool) {
                 let _ = main.evaluate_script("note('')");
                 let _ = main.set_bounds(area(&window, true, true));
             }
+            Event::UserEvent(m) if m.starts_with("answer ") => {
+                let sent = crate::assistant::agent(5).post(&answer_url).header("X-Vanta", &answer_token).send_json(serde_json::json!({ "cmd": "tune_answer", "text": &m[7..] })).is_ok_and(|r| r.status() == 200);
+                if sent { *flow = ControlFlow::Exit; } else { let _ = main.evaluate_script("note('Vanta did not take the answer. Paste it on the Tune page.')"); }
+            }
             Event::UserEvent(m) => {
                 if m.starts_with("chatgpt") { asked = m.clone(); added = false; }
                 let url = match m.split_once(' ') {
@@ -83,10 +106,10 @@ pub fn run(tune: bool) {
                             Some(w) => { let _ = w.load_url(&u); let _ = w.set_visible(true); }
                             None => {
                                 let (loaded, said) = (page.clone(), page.clone());
-                                web = WebViewBuilder::new_with_web_context(&mut ctx).with_url(&u).with_bounds(area(&window, true, false))
+                                web = WebViewBuilder::new_with_web_context(&mut ctx).with_url(&u).with_bounds(area(&window, true, false)).with_initialization_script(ESC)
                                     .with_on_page_load_handler(move |e, url| if matches!(e, PageLoadEvent::Finished) { let _ = loaded.send_event(if is_chatgpt(&url) { "loaded" } else { "away" }.into()); })
-                                    // Web pages may only report how attaching went.
-                                    .with_ipc_handler(move |r| if is_chatgpt(&r.uri().to_string()) && matches!(r.body().as_str(), "attach done" | "attach failed") { let _ = said.send_event(r.into_body()); })
+                                    // Web pages may only close the panel or report how attaching went.
+                                    .with_ipc_handler(move |r| if r.body() == "close" || is_chatgpt(&r.uri().to_string()) && matches!(r.body().as_str(), "attach done" | "attach failed") { let _ = said.send_event(r.into_body()); })
                                     .build_as_child(&window).ok();
                             }
                         }
@@ -112,5 +135,7 @@ pub fn run(tune: bool) {
             }
             _ => {}
         }
+        // Gone at once, even while the web page still shuts down.
+        if *flow == ControlFlow::Exit { window.set_visible(false); }
     });
 }

@@ -1,6 +1,6 @@
 [package]
 name = "vanta"
-version = "8.0.0"
+version = "9.0.0"
 edition = "2024"
 description = "Light gaming mode, overlay, replay and phone remote for Windows"
 

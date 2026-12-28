@@ -60,7 +60,7 @@ impl App {
             Stage::Plan => self.tune_plan(ui, t, &s),
             Stage::Closing | Stage::Starting => { t.card(ui, |ui| {
                 t.title(ui, if s.stage == Stage::Closing { "Waiting for the game to close" } else { "Starting the game again" });
-                t.dim(ui, if s.stage == Stage::Closing { "If it is still open, save and quit it yourself. Vanta never forces it. The settings change as soon as it is closed." } else { "The new settings are in place." });
+                t.dim(ui, if s.stage == Stage::Closing { "If it is still open, save and quit it yourself. Vanta never forces it and goes on as soon as it is closed." } else { "This can take a minute." });
                 if s.stage == Stage::Closing && ui.button("Cancel").clicked() { self.cmd(Cmd::TuneStop); }
             }); }
             Stage::Again => { t.card(ui, |ui| {
@@ -70,15 +70,22 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui.add_enabled_ui(d.live.game.is_some(), |ui| t.primary(ui, "Measure again")).inner.clicked() { self.cmd(Cmd::Tune { ai: s.ai }); }
                     if ui.button("Skip this").clicked() { self.cmd(Cmd::TuneStop); }
-                    if s.auto && ui.button("Undo the changes").on_hover_text("Close the game first").clicked() { self.cmd(Cmd::TuneUndo { id: s.game_id.clone() }); }
+                    if s.auto && ui.button("Undo and restart").on_hover_text("Closes the game, puts the old settings back and starts it again").clicked() { self.cmd(Cmd::TuneBack); }
                 });
             }); }
             Stage::Done => {
                 t.card(ui, |ui| {
-                    t.title(ui, &format!("{} is tuned", s.game));
+                    t.title(ui, &if s.worse { format!("{} got slower", s.game) } else { format!("{} is tuned", s.game) });
                     numbers(ui, t, s.before.as_ref(), s.after.as_ref(), s.target);
-                    if !s.note.is_empty() { ui.add_space(4.0); ui.label(&s.note); }
+                    if !s.note.is_empty() { ui.add_space(4.0); ui.label(if s.worse { RichText::new(&s.note).color(WARM) } else { RichText::new(&s.note) }); }
+                    if s.worse && s.auto { t.dim(ui, "Save in your game first. Vanta closes it and starts it again."); }
                     ui.horizontal(|ui| {
+                        if s.worse {
+                            if s.auto && t.primary(ui, "Put old settings back and restart").clicked() { self.cmd(Cmd::TuneBack); }
+                            if ui.button("Measure again").clicked() { self.cmd(Cmd::TuneReady); }
+                            if ui.button(if s.auto { "Keep the new ones" } else { "Finish" }).clicked() { self.cmd(Cmd::TuneStop); }
+                            return;
+                        }
                         if t.primary(ui, "Finish").clicked() { self.cmd(Cmd::TuneStop); }
                         if ui.add_enabled(d.live.game.is_some(), Button::new("Tune again")).clicked() { self.cmd(Cmd::Tune { ai: s.ai }); }
                     });
@@ -109,7 +116,7 @@ impl App {
         });
         t.section(ui, "How it works", "", |ui| {
             t.dim(ui, "Known games: Vanta writes the settings file itself. The game must close for that, because games read this file only when they start. A copy of the old file is kept, and Undo brings the old settings back.");
-            t.dim(ui, "Other games and games with anti-cheat: Vanta lists what to set in the game's own menu, so no restart is needed unless the game asks for one. Then it measures again.");
+            t.dim(ui, "Other games and games with anti-cheat: Vanta lists what to set in the game's own menu, with a button to restart the game if it asks for that. Then it measures again. If the game got slower, Vanta says so and offers the way back.");
         });
     }
 
@@ -129,6 +136,7 @@ impl App {
             ui.horizontal(|ui| {
                 if s.auto { if t.primary(ui, "I saved. Apply and restart").clicked() { self.cmd(Cmd::TuneApply); } }
                 else if t.primary(ui, "I set them. Measure again").clicked() { self.cmd(Cmd::TuneReady); }
+                if !s.auto && ui.button("Restart the game").on_hover_text("For games that use new settings only after a restart. Save first.").clicked() { self.cmd(Cmd::TuneRestart); }
                 if ui.button("Cancel").clicked() { self.cmd(Cmd::TuneStop); }
             });
         });
@@ -142,7 +150,7 @@ impl App {
     /// ChatGPT has no free way in for programs, so its answer comes back by copy and paste.
     fn chat_answer(&mut self, ui: &mut Ui, t: &Skin) {
         t.section(ui, "Use ChatGPT instead", "It searches the web itself.", |ui| {
-            t.dim(ui, "Opens ChatGPT with your question filled in. Press send, copy its whole answer and paste it here. Only values the game knows are taken from it.");
+            t.dim(ui, "Opens ChatGPT with your question filled in. Press send, then the copy button under the answer. Vanta takes the answer from the clipboard and closes ChatGPT. You can also paste it here.");
             ui.horizontal(|ui| {
                 if ui.button("Ask ChatGPT").clicked() { self.cmd(Cmd::TuneChat); }
                 let r = field(ui, TextEdit::singleline(&mut self.tuned.answer).hint_text("Paste the answer here").desired_width(360.0));
