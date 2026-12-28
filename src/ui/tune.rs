@@ -124,7 +124,7 @@ impl App {
         t.section(ui, "How it works", "", |ui| {
             t.dim(ui, "Crimson Desert: Vanta sets the values in the game's own menu while it runs. It reads the menu on the screen, without AI. No restart.");
             t.dim(ui, "Other known games: Vanta writes the settings file itself. The game must close for that, because games read this file only when they start. A copy of the old file is kept, and Undo brings the old settings back.");
-            t.dim(ui, "Other games and games with anti-cheat: Vanta lists what to set in the game's own menu, with a button to restart the game if it asks for that. Then it measures again. If the game got slower, Vanta says so and offers the way back.");
+            t.dim(ui, "Other games and games with anti-cheat: Vanta lists what to set in the game's own menu, with a button to restart the game if it asks for that. Then it measures again. You can go on round after round, until the game holds your screen's speed with a good 1% low. Settings never go below the point where the game starts to look bad. If the game got slower, Vanta says so and offers the way back.");
         });
     }
 

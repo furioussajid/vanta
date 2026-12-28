@@ -82,7 +82,7 @@ impl Core {
         let mut seen = self.card_seen.lock().unwrap();
         let since = match *seen { Some((s, r, t)) if s == l.tune.stage && r == l.tune.round => t, _ => { let t = Instant::now(); *seen = Some((l.tune.stage, l.tune.round, t)); t } };
         // Good news leaves by itself; a hidden card has an old date.
-        let end = match l.tune.stage { Stage::Done if !l.tune.worse => 20, Stage::Failed => 20, _ => 1800 };
+        let end = match l.tune.stage { Stage::Done if !l.tune.worse => 90, Stage::Failed => 20, _ => 1800 };
         if since.elapsed().as_secs() >= end { return None; }
         crate::tuner::card(&l.tune, &self.cfg.read().unwrap().key_tune, hide)
     }
@@ -179,8 +179,12 @@ impl Core {
             Cmd::TuneApply => self.tune_restart(crate::tuner::Restart::Apply)?,
             Cmd::TuneBack => self.tune_restart(crate::tuner::Restart::Back)?,
             Cmd::TuneRestart => self.tune_restart(crate::tuner::Restart::Plain)?,
-            Cmd::TuneLive => self.tune_live(self.live.read().unwrap().tune.stage != crate::tuner::Stage::Plan)?,
-            Cmd::TuneKey => { self.show_card(); if let Err(e) = self.tune_key() { self.say_on_screen(e.clone(), false); return Err(e); } }
+            Cmd::TuneLive => { let back = self.live.read().unwrap().tune.stage != crate::tuner::Stage::Plan; self.tune_live(back)? }
+            Cmd::TuneKey => {
+                // Without the card in view the key does the plain thing: measure.
+                let (seen, t) = (self.card(false).is_some(), self.live.read().unwrap().tune.clone());
+                self.show_card();
+                if let Err(e) = if seen || t.stage.busy() { self.tune_key() } else { self.tune(t.ai) } { self.say_on_screen(e.clone(), false); return Err(e); } }
             Cmd::TuneHide => { let t = self.live.read().unwrap().tune.clone(); *self.card_seen.lock().unwrap() = Some((t.stage, t.round, Instant::now() - Duration::from_secs(3600))); self.post(MSG_FLASH); }
             Cmd::TuneReady => self.tune_ready()?,
             Cmd::TuneStop => self.tune_stop()?,

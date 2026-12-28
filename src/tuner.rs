@@ -1,5 +1,5 @@
 //! Tuning a game from start to end: measure, plan, close and change, start again, measure again.
-use crate::{assistant, config::AntiCheat, core::{Cmd, Core, encode, spawn_self}, history, menu::{self, Goal, Outcome}, library::{self, Game, same_game}, sensors, state::Live, tune::{self, Change, Edit, Ladder, Need, Profile, Record, Shot, Tip}, win};
+use crate::{assistant, config::AntiCheat, core::{Cmd, Core, encode, spawn_self}, history, menu::{self, Goal, Outcome}, library::{self, Game, same_game}, sensors, state::Live, tune::{self, RECONSTRUCTION, Change, Edit, Ladder, Need, Profile, Record, Shot, Tip}, win};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, sync::{Arc, atomic::Ordering::Relaxed}, thread, time::{Duration, Instant}};
@@ -41,7 +41,11 @@ pub struct Tuning {
 /// What the background part remembers about the game being tuned.
 #[derive(Clone)]
 pub struct Job { game: Game, exe: String, hz: f32, dlss: bool, scale: f32, gain: f32, first: Shot, last: Shot, goals: Vec<Goal>, /// The way back through the menu.
-    back: Vec<Goal> }
+    back: Vec<Goal>,
+    /// Lowered in an earlier round, so not raised again: that would go back and forth forever.
+    lowered: Vec<String>,
+    /// Made the game slower, so left alone.
+    skip: Vec<String> }
 
 /// What happens to the game's settings while it is closed.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -73,7 +77,8 @@ impl Core {
             if again { t.stage = Stage::Check; } else { *t = Tuning { stage: Stage::Measure, game_id: g.id.clone(), game: g.name.clone(), ai, rev: t.rev, ..Default::default() }; }
             (t.left, t.note) = (SECS, String::new());
         });
-        if !again { *self.job.lock().unwrap() = None; }
+        // What was learned about this game stays for the next round.
+        if !again { let mut j = self.job.lock().unwrap(); if j.as_ref().is_some_and(|j| j.game.id != g.id) { *j = None; } }
         Ok(())
     }
     pub fn tune_stop(&self) -> Result<(), String> {
@@ -91,7 +96,9 @@ impl Core {
         if !first { return self.compare(shot); }
         self.tuning_set(|t| { t.before = Some(shot); t.stage = Stage::Think; });
         let exe = win::process_path(pid).unwrap_or(g.exe.clone());
-        let job = Job { hz: win::screen_hz(pid), dlss: sensors::card().0.contains("RTX"), game: g, exe, scale: 1.0, gain: 1.0, first: shot, last: shot, goals: vec![], back: vec![] };
+        let old = self.job.lock().unwrap().clone().filter(|j| j.game.id == g.id);
+        let (scale, lowered, skip) = old.map_or((1.0, vec![], vec![]), |j| (j.scale, j.lowered, j.skip));
+        let job = Job { hz: win::screen_hz(pid), dlss: sensors::card().0.contains("RTX"), game: g, exe, scale, gain: 1.0, first: shot, last: shot, goals: vec![], back: vec![], lowered, skip };
         *self.job.lock().unwrap() = Some(job.clone());
         if ai { self.plan_with_ai(job) } else { self.plan(&job, None) }
     }
@@ -112,7 +119,8 @@ impl Core {
         let mut sources = vec![];
         let mut goals = vec![];
         if let Some(p) = &p {
-            let (mut at, g) = tune::choose(&p.ladders, &j.last, target, j.scale);
+            let mut at = self.pick(j, p, &j.last, target);
+            let g = tune::effect(&p.ladders, &at, j.scale);
             gain = g;
             let mut reasons = BTreeMap::new();
             if let Some(a) = &ai {
@@ -122,6 +130,7 @@ impl Core {
                 for (i, to, why) in a.picks(&p.ladders) { at[i] = if slow { to.min(p.ladders[i].at) } else { to }; if at[i] == to && !why.is_empty() { reasons.insert(p.ladders[i].id.clone(), why); } }
                 // Nor may it leave the game slower than Vanta's own rules would.
                 if slow && (matches!(need, Need::Processor(_)) || tune::effect(&p.ladders, &at, j.scale) < g * 0.97) { for (a, r) in at.iter_mut().zip(&rules) { *a = (*a).min(*r); } }
+                self.settled(j, p, &mut at);
                 gain = tune::effect(&p.ladders, &at, j.scale);
             }
             changes = p.changes(&at, &reasons);
@@ -136,20 +145,33 @@ impl Core {
         let auto = changes.iter().any(|c| !c.edits.is_empty());
         let nothing = changes.is_empty() && tips.is_empty();
         if let Some(x) = self.job.lock().unwrap().as_mut() { (x.gain, x.goals) = (gain, goals); }
-        let note = if nothing { "Your settings already fit this PC. Nothing needs to change.".into() }
+        let note = if nothing { ending(&j.last, target, p.as_ref().is_some_and(|p| p.title == "Crimson Desert")) }
             else if auto || live { String::new() }
             else if p.is_some() { "The settings file already fits. What is left is in the game's own menu.".into() }
             else if tune::protected(&j.game) || cfg.anti_cheat == AntiCheat::On { "This game has anti-cheat, so Vanta does not touch its files. Set these in the game's menu.".into() }
             else { "Vanta does not know this game's settings file, so it changes nothing itself. Set these in the game's menu.".to_string() };
         let note = if !tips.is_empty() && matches!(tune::need(&j.last, target), Need::Card(n) | Need::Processor(n) if n > 1.03) { format!("{note} Vanta cannot see what the menu is set to now. Leave anything that is already lower.").trim().to_string() } else { note };
         self.tuning_set(|t| {
+            if nothing && t.after.is_none() { t.after = t.before; }
             t.stage = if nothing { Stage::Done } else { Stage::Plan };
             (t.auto, t.live, t.changes, t.tips, t.target, t.round, t.expect) = (auto, live, changes, tips, target, t.round + 1, if gain > 1.02 { j.last.fps * gain } else { 0.0 });
             if by_ai { t.sources = sources; }
             // A reason why the AI did not answer stays in view.
             t.note = [std::mem::take(&mut t.note), note].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
         });
-        if nothing { self.say_on_screen("Your settings already fit this PC", true); }
+    }
+
+    /// The places Vanta's own rules choose for the next round.
+    fn pick(&self, j: &Job, p: &Profile, s: &Shot, target: f32) -> Vec<usize> {
+        let mut at = tune::choose(&p.ladders, s, target, j.scale).0;
+        self.settled(j, p, &mut at);
+        // Looked up in the menu once, as nothing else costs as much.
+        if matches!(tune::need(s, target), Need::Card(n) if n > 1.03) && let Some(i) = p.ladders.iter().position(|l| l.id == RECONSTRUCTION) && !j.skip.iter().any(|x| x == RECONSTRUCTION) { at[i] = 0; }
+        at
+    }
+    /// Takes back choices that earlier rounds have ruled out.
+    fn settled(&self, j: &Job, p: &Profile, at: &mut [usize]) {
+        for (l, a) in p.ladders.iter().zip(at.iter_mut()) { if j.skip.contains(&l.id) || *a > l.at && j.lowered.contains(&l.id) { *a = l.at; } }
     }
 
     fn plan_with_ai(&self, j: Job) {
@@ -179,7 +201,7 @@ impl Core {
         let mut q = format!("Search the web for tested, optimized PC graphics settings for the game {}. Then choose the best ones for this PC. Goal: a steady {target:.0} FPS{size} with the best picture. PC: {card} with {memory:.0} GB video memory, {}, {ram:.0} GB memory. Measured now: {:.0} FPS average, {:.0} FPS 1% low, {held}. ",
             j.game.name.replace(['™', '®'], ""), sensors::processor(), s.fps, s.low1);
         match &p {
-            Some(p) => { q += "These settings can be changed, given as id (name): current value, allowed values. "; for l in &p.ladders { q += &format!("{} ({}): {}, one of {}. ", l.id, l.name, l.steps[l.at].label, l.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>().join("/")); } }
+            Some(p) => { q += "These settings can be changed, given as id (name): current value, allowed values. "; for l in &p.ladders { q += &format!("{} ({}): {}, one of {}. ", l.id, l.name, if l.sure { l.steps[l.at].label.as_str() } else { "not known" }, l.steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>().join("/")); } }
             None => q += "List the settings to choose in the game's own menu. ",
         }
         if held != "there is speed to spare" { q += "The game is too slow now, so never choose a value above the current one, and in menu list only changes that make it faster. The current menu values are unknown, so write those as 'Medium or lower'. "; }
@@ -293,7 +315,9 @@ impl Core {
         thread::sleep(Duration::from_millis(1200));
         if self.stage() != Stage::Setting { return Ok(()); }
         let mut done = vec![];
-        let r = menu::run(&mut menu::Player::new(|| self.stage() == Stage::Setting && front()), &goals, &mut done);
+        let mut p = menu::Player::new(|| self.stage() == Stage::Setting && front(), |s| self.tuning_set(|t| t.note = s.into()));
+        let r = menu::run(&mut p, &goals, &mut done);
+        if r.is_err() || done.iter().any(|d| matches!(d.1, Outcome::Failed(_))) { p.save_log(&crate::config::data_dir()); }
         self.live_done(&j, was, &goals, done, r.err(), back);
         Ok(())
     }
@@ -304,6 +328,7 @@ impl Core {
         let p = self.own_profile(j);
         for (i, o) in done {
             let g = &goals[i];
+            if g.id == RECONSTRUCTION && !matches!(o, Outcome::Failed(_)) && let Some(x) = self.job.lock().unwrap().as_mut() { x.skip.push(g.id.clone()); }
             match o {
                 Outcome::Set(from) => {
                     let place = p.as_ref().and_then(|p| p.place(&g.id));
@@ -316,21 +341,23 @@ impl Core {
             }
         }
         let bad = [failed.join(". "), error.clone().unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(". ");
-        if back {
-            if bad.is_empty() { let _ = tune::keep(&j.game.id, None); }
-            self.tuning_set(|t| *t = if bad.is_empty() { Tuning { rev: t.rev + 1, ..Default::default() } } else { Tuning { note: bad.clone(), ..was.clone() } });
-            return self.say_on_screen(if bad.is_empty() { "Your old settings are back".to_string() } else { bad }, true);
-        }
         if let (false, Some(p)) = (made.is_empty(), &p) {
             let old = tune::records().remove(&j.game.id);
             let mut r = old.unwrap_or(Record { before: j.first, ..Default::default() });
             r.changes = tune::join(r.changes, made.clone());
             (r.when, r.game, r.file, r.ai, r.target, r.after) = (history::now(), j.game.name.clone(), p.doc.path.to_string_lossy().into(), was.ai, was.target, None);
-            if let Err(e) = tune::keep(&j.game.id, Some(r)) { self.notify(e); }
+            // Back to where it all began: nothing left to undo.
+            if let Err(e) = tune::keep(&j.game.id, (!r.changes.is_empty()).then_some(r)) { self.notify(e); }
+        }
+        if back {
+            if was.worse && let Some(x) = self.job.lock().unwrap().as_mut() { x.skip.extend(goals.iter().filter(|g| g.label != "Upscale Resolution").map(|g| g.id.clone())); }
+            self.tuning_set(|t| *t = if bad.is_empty() { Tuning { rev: t.rev + 1, ..Default::default() } } else { Tuning { note: bad.clone(), ..was.clone() } });
+            return self.say_on_screen(if bad.is_empty() { "Your old settings are back".to_string() } else { bad }, true);
         }
         if let Some(x) = self.job.lock().unwrap().as_mut() {
-            // The first way back is the one to the user's own settings.
-            for w in ways { if !x.back.iter().any(|b| b.id == w.id) { x.back.push(w); } }
+            // The way back undoes this round only, so what earlier rounds gained stays.
+            for w in &ways { if goals.iter().any(|g| g.id == w.id && g.to < w.to) && !x.lowered.contains(&w.id) { x.lowered.push(w.id.clone()); } }
+            x.back = ways;
         }
         let count = made.len();
         self.tuning_set(|t| {
@@ -372,16 +399,17 @@ impl Core {
             let _ = tune::keep(&j.game.id, Some(r));
             self.tuning_set(|t| t.rev += 1);
         }
-        let short = shot.fps < target * 0.93;
+        let dips = shot.low1 < target * tune::LOWS * 0.95 && shot.gpu.is_some_and(|g| g >= 90.0);
+        let short = shot.fps < target * 0.97 || dips;
         let spare = matches!(tune::need(&shot, target), Need::Card(n) if n < 0.75);
-        if round < 2 && notes.is_empty() && (short || spare) {
-            let more = self.own_profile(&j).is_some_and(|p| { let at = tune::choose(&p.ladders, &shot, target, j.scale).0; p.ladders.iter().zip(&at).any(|(l, a)| l.at != *a) });
-            if more || !auto {
-                self.tuning_set(|t| t.note = if short { format!("{} One more round is ready.", if real > 0.03 { "Better, but still below the goal." } else { "About as fast as before." }) } else { "There is still speed to spare. One more round is ready.".into() });
+        if round < 9 && notes.is_empty() && (short || spare) {
+            let more = self.own_profile(&j).is_some_and(|p| { let at = self.pick(&j, &p, &shot, target); p.ladders.iter().zip(&at).any(|(l, a)| l.at != *a) });
+            if more || !auto && !live && round < 2 {
+                self.tuning_set(|t| t.note = if short { format!("{} One more round is ready.", if real > 0.03 { "Better, but still below the goal." } else { "About as fast as before." }).trim_end().to_string() } else { "There is still speed to spare. One more round is ready.".into() });
                 return self.plan(&j, None);
             }
         }
-        notes.push(if short { "This is as far as these settings go. The rest is the limit of the PC or the game.".into() } else { "The game holds the goal.".into() });
+        notes.push(ending(&shot, target, self.own_profile(&j).is_some_and(|p| p.title == "Crimson Desert")));
         self.tuning_set(|t| { t.stage = Stage::Done; t.note = notes.join(" "); });
     }
 
@@ -409,6 +437,15 @@ impl Core {
     fn launch(self: &Arc<Self>, id: String) -> Result<(), String> { self.exec(Cmd::Launch { id }) }
 }
 
+/// How it stands when there is nothing left to change.
+fn ending(s: &Shot, target: f32, crimson: bool) -> String {
+    let lows = s.low1 >= target * tune::LOWS * 0.95;
+    if s.fps >= target * 0.97 { return if lows { format!("Goal reached: {target:.0} FPS with a steady 1% low of {:.0}.", s.low1) } else { format!("Goal of {target:.0} FPS reached. The dips to {:.0} do not come from the graphics settings, but from the processor or from loading.", s.low1) }; }
+    let mut t = format!("Best balance for this PC: {:.0} FPS, 1% low {:.0}. Going lower would cost the good looks and gain little.", s.fps, s.low1);
+    if crimson { t += " For more, try Upscale Mode AMD FSR with its frame generation in the Video settings."; }
+    t
+}
+
 /// What the card over the game says about tuning.
 pub fn card(t: &Tuning, key: &str, hide: bool) -> Option<Card> {
     let press = |s: &str| if key.is_empty() { vec![] } else { vec![(key.to_string(), s.to_string())] };
@@ -420,17 +457,17 @@ pub fn card(t: &Tuning, key: &str, hide: bool) -> Option<Card> {
         Stage::Plan => {
             c.title = "Tuning ready".into();
             c.rows = t.changes.iter().map(|c| [c.name.clone(), c.from.clone(), c.to.clone()]).chain(t.tips.iter().map(|x| [x.name.clone(), String::new(), x.value.clone()])).collect();
-            let gain = if t.expect > 0.0 { format!("Now {:.0} FPS. Expected: about {:.0}. ", t.before.map_or(0.0, |s| s.fps), t.expect) } else { String::new() };
+            let gain = if t.expect > 0.0 { format!("Now {:.0} FPS. Expected: about {:.0}. ", t.after.or(t.before).map_or(0.0, |s| s.fps), t.expect) } else { String::new() };
             c.note = gain + &t.note;
             c.keys = press(if t.live { "Set them now, no restart" } else if t.auto { "Save your game first, then: change and restart" } else { "I set them, measure again" });
         }
-        Stage::Setting => { c.title = "Vanta is setting the menu".into(); c.note = "Let go of the mouse and keys.".into(); c.keys = press("Stop"); }
+        Stage::Setting => { c.title = "Vanta is setting the menu".into(); c.note = if t.note.is_empty() { "Let go of the mouse and keys.".into() } else { t.note.clone() }; c.keys = press("Stop"); }
         Stage::Closing | Stage::Starting => return None,
         Stage::Again => { c.title = "Now go back to the same place".into(); c.note = t.note.clone(); c.keys = press("Measure again"); }
         Stage::Done => {
-            c.title = match (t.before, t.after) { (Some(a), Some(b)) => format!("{:.0} FPS, before {:.0}", b.fps, a.fps), _ => "Tuning done".into() };
+            c.title = match (t.before, t.after) { (Some(a), Some(b)) if a != b => format!("{:.0} FPS, before {:.0}", b.fps, a.fps), _ => "Tuning done".into() };
             c.note = t.note.clone();
-            if t.worse && (t.live || t.auto) { c.keys = press(if t.live { "Put the old settings back" } else { "Save first, then: old settings and restart" }); }
+            if t.worse && (t.live || t.auto) { c.keys = press(if t.live { "Put the old settings back" } else { "Save first, then: old settings and restart" }); } else { c.keys = press("Tune again"); }
         }
         Stage::Failed => { c.title = "Tuning stopped".into(); c.note = t.note.clone(); c.keys = press("Try again"); }
     }
@@ -546,7 +583,7 @@ pub fn rehearse(core: &Arc<Core>, shot: Shot, id: &str, exe: &str, ai: bool) -> 
     if core.stage() == Stage::Again { core.compare(shot); return Ok(()); }
     let g = core.games.read().unwrap().iter().find(|g| g.id == id).cloned().ok_or("Game not found.")?;
     core.tuning_set(|t| *t = Tuning { stage: Stage::Think, game_id: g.id.clone(), game: g.name.clone(), ai, before: Some(shot), rev: t.rev, ..Default::default() });
-    let j = Job { game: g, exe: exe.into(), hz: 74.0, dlss: true, scale: 1.0, gain: 1.0, first: shot, last: shot, goals: vec![], back: vec![] };
+    let j = Job { game: g, exe: exe.into(), hz: 74.0, dlss: true, scale: 1.0, gain: 1.0, first: shot, last: shot, goals: vec![], back: vec![], lowered: vec![], skip: vec![] };
     *core.job.lock().unwrap() = Some(j.clone());
     if ai { core.plan_with_ai(j) } else { core.plan(&j, None) }
     Ok(())

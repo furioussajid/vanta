@@ -298,6 +298,8 @@ fn unreal(doc: Doc) -> Option<Profile> {
     Some(Profile { title: "Unreal Engine", ladders: l, limiter, cap: None, also: vec![], safe: false, menu_upscaler: true, doc })
 }
 
+pub const RECONSTRUCTION: &str = "_enableRayReconstruction";
+
 /// Crimson Desert writes every quality level by name. The names are the ones in its own program file.
 /// The costs follow Hardware Unboxed's test, in which few settings but the lighting matter.
 /// `old` is an RTX 20 or 30 card, on which DLSS 4.5 takes far more time than 4.0.
@@ -329,6 +331,10 @@ fn crimson(doc: Doc, old: bool) -> Profile {
         let v = ["NVIDIA DLSS 4.0", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.5 L"];
         l.extend(Ladder::new(&doc, "_upscaleModeSelect", "DLSS version", Model, 0, v.iter().map(|v| step(v, &[("@_value", "_upscaleModeSelect", v)])).collect()).map(|x| Ladder { cost: vec![0.0, 0.18, 0.03], menu: Some(("Video", "Upscale Mode", v.map(|v| (v.to_string(), v.to_string())).to_vec())), ..x }));
     }
+    // By far the heaviest choice, and left out of the file while it stands at its default.
+    let at = doc.get("@_value", RECONSTRUCTION).map(|v| !same(v, "False"));
+    l.push(Ladder { id: RECONSTRUCTION.into(), name: "Ray Reconstruction".into(), kind: Rays, steps: vec![step("Off", &[("@_value", RECONSTRUCTION, "False")]), step("On", &[("@_value", RECONSTRUCTION, "True")])], at: at.unwrap_or(true) as usize, floor: 0, cost: vec![0.0; 2], sure: at.is_some(),
+        menu: Some(("Video", "NVIDIA DLSS Ray Reconstruction|AMD FSR Ray Regeneration", vec![("Off".into(), "False".into()), ("On".into(), "True".into())])) });
     let also = vec![("@_selectPreset".into(), "<EngineOptionSave".into(), "Custom".into())];
     Profile { title: "Crimson Desert", ladders: l, limiter: None, cap: None, also, safe: true, menu_upscaler, doc }
 }
@@ -402,12 +408,18 @@ pub fn target(aim: Aim, screen: f32, cap: Option<f32>) -> f32 {
 
 /// A little more than the target, so heavier scenes still hold it.
 const MARGIN: f32 = 1.08;
+/// The 1% low that still feels smooth, as a share of the target.
+pub const LOWS: f32 = 0.72;
 pub fn need(s: &Shot, target: f32) -> Need {
     let slow = target / s.fps.max(1.0);
     match s.gpu {
         Some(g) if g < 90.0 && slow > 1.05 && (s.cpu >= 85.0 || s.core >= 92.0) => Need::Processor(slow),
         // Held by a limit: the unused part of the card says how fast it could go.
-        Some(g) => Need::Card(target * MARGIN / (s.fps.max(1.0) * (95.0 / g.clamp(20.0, 95.0)))),
+        Some(g) => {
+            // Dips count as well, as long as the card is what causes them.
+            let dips = if g >= 90.0 && s.low1 > 0.0 { (target * LOWS / s.low1).min(1.12) } else { 0.0 };
+            Need::Card((target * MARGIN / (s.fps.max(1.0) * (95.0 / g.clamp(20.0, 95.0)))).max(dips))
+        }
         None if slow > 1.03 => Need::Card(slow * MARGIN),
         None => Need::Fine,
     }
@@ -435,7 +447,8 @@ pub fn choose(l: &[Ladder], s: &Shot, target: f32, scale: f32) -> (Vec<usize>, f
     match need(s, target) {
         Need::Card(n) if n > 1.03 => lower(1.0 / n, false),
         Need::Processor(n) => lower(1.0 / (n * MARGIN), true),
-        Need::Card(n) if n < 0.95 => {
+        // A game that dips needs its reserves.
+        Need::Card(n) if n < 0.95 && (s.low1 <= 0.0 || s.low1 >= target * LOWS * 0.95) => {
             let room = 1.0 / n;
             loop {
                 let can = |i: usize| {
@@ -486,7 +499,7 @@ impl Profile {
     pub fn changes(&self, at: &[usize], reasons: &BTreeMap<String, String>) -> Vec<Change> {
         self.ladders.iter().zip(at).filter(|(l, a)| l.at != **a).map(|(l, &a)| {
             let to = &l.steps[a];
-            Change { name: l.name.clone(), from: if l.sure { l.steps[l.at].label.clone() } else { "Game default".into() }, to: to.label.clone(), why: reasons.get(&l.id).cloned().unwrap_or_else(|| why(l.kind, a > l.at).into()), edits: self.edits(&to.set) }
+            Change { name: l.name.clone(), from: if l.sure { l.steps[l.at].label.clone() } else if l.id == RECONSTRUCTION { "Not known".into() } else { "Game default".into() }, to: to.label.clone(), why: reasons.get(&l.id).cloned().unwrap_or_else(|| why(l.kind, a > l.at).into()), edits: self.edits(&to.set) }
         }).collect()
     }
     /// The same changes as steps in the game's own menu, for games whose menu Vanta can work.

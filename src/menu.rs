@@ -21,7 +21,7 @@ pub struct Goal { pub id: String, pub name: String, pub tab: &'static str, pub l
 pub enum Outcome { Set(Option<usize>), Already(usize), Failed(String) }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Key { Left, Right, Apply, Menu }
+pub enum Key { Left, Right, Apply, Menu, Select }
 
 /// What the steps below need from a game. The tests put a drawn menu in its place.
 pub trait Game {
@@ -32,6 +32,8 @@ pub trait Game {
     fn wheel(&mut self, down: bool);
     /// Height of the picture as a share of its width.
     fn shape(&self) -> f32;
+    /// Shows a line on the card over the game.
+    fn say(&mut self, _: &str) {}
     fn rest(&self, ms: u64) { thread::sleep(Duration::from_millis(ms)); }
 }
 
@@ -70,20 +72,43 @@ fn value(t: &[Text], r: &Text) -> Option<(String, f32)> {
 }
 
 // ---- working the menu -----------------------------------------------------
-fn tab<'a>(t: &'a [Text], name: &str) -> Option<&'a Text> { t.iter().filter(|x| x.y < 0.18).filter_map(|x| close(&x.s, name).map(|d| (d, x))).min_by_key(|x| x.0).map(|x| x.1) }
-fn hit(g: &mut dyn Game, t: &Text) { g.point(t.x + t.w / 2.0, t.middle()); g.rest(150); g.click(); g.rest(600); }
+/// The heading of a settings page. Only counts next to other headings, as the same word may stand elsewhere.
+fn tab<'a>(t: &'a [Text], name: &str) -> Option<&'a Text> {
+    let best = |n: &str| t.iter().filter(|x| x.y < 0.3).filter_map(|x| close(&x.s, n).map(|d| (d, x))).min_by_key(|x| x.0).map(|x| x.1);
+    let x = best(name)?;
+    let near = ["Video", "Graphics", "Audio", "Input", "Accessibility"].iter().filter(|n| **n != name && best(n).is_some_and(|o| (o.middle() - x.middle()).abs() < 0.03)).count();
+    (near >= 2).then_some(x)
+}
+fn hit(g: &mut dyn Game, t: &Text) { g.point(t.x + t.w / 2.0, t.middle()); g.rest(150); g.click(); g.rest(700); }
 
-/// Opens one page of the settings, from the game itself if it has to.
+/// The way to the settings, deepest first, so that what is already open is never opened again.
+/// Nothing else is ever clicked: these menus also hold things like loading a save.
+const WAY: [&str; 3] = ["Settings|Game Settings", "Options|Option", "Others|Other"];
+
+/// Opens one page of the settings, from the game itself if it has to. If the way is not found,
+/// the user is asked to open it and the work goes on from there.
 fn open(g: &mut dyn Game, name: &str) -> Result<(), String> {
-    let mut asked = false;
-    for i in 0..7 {
+    let (mut tries, mut asked, mut told) = ([0; WAY.len()], false, false);
+    for i in 0..150 {
         let t = g.look(i % 2 == 1)?;
         if let Some(x) = tab(&t, name) { let x = x.clone(); hit(g, &x); return Ok(()); }
-        if let Some(x) = tab(&t, "Others|Settings|Options") { let x = x.clone(); hit(g, &x); continue; }
-        // Once only: a second press would close what the first one opened.
-        if !asked && i > 0 { asked = true; g.key(Key::Menu); g.rest(1200); } else { g.rest(400); }
+        if i < 14 {
+            let next = (0..WAY.len()).find_map(|k| { let x = t.iter().filter(|x| x.y < 0.88).filter_map(|x| close(&x.s, WAY[k]).map(|d| (d, x))).min_by_key(|x| x.0)?.1; Some((k, x.clone())) }.filter(|x| tries[x.0] < 2));
+            if let Some((k, x)) = next {
+                // A click may only mark an entry, so the second time it is also confirmed.
+                hit(g, &x);
+                if tries[k] == 1 { g.key(Key::Select); g.rest(700); }
+                tries[k] += 1;
+                continue;
+            }
+            // Once only: a second press would close what the first one opened.
+            if !asked && i > 0 && tries == [0; WAY.len()] { asked = true; g.key(Key::Menu); g.rest(1300); } else { g.rest(300); }
+            continue;
+        }
+        if !told { told = true; g.say(&format!("Please open the game's settings at {name}. Vanta goes on by itself.")); }
+        g.rest(600);
     }
-    Err(format!("The game's {name} settings were not found on the screen. Open them yourself, then try again. The game must be in English."))
+    Err(format!("The game's {name} settings were not found on the screen. The game must be in English."))
 }
 
 /// Looks for a row, scrolling through the list if it is not in view.
@@ -113,11 +138,12 @@ fn set(g: &mut dyn Game, goal: &Goal) -> Result<Outcome, String> {
         let Some((mut r, mut t)) = find(g, goal.label)? else { return Ok(Outcome::Failed("not found in the menu".into())) };
         // A second look at another size settles what could not be read.
         if value(&t, &r).and_then(|v| which(&v.0, &goal.values)).is_none() { let u = g.look(true)?; if let Some(x) = row(&u, goal.label) && value(&u, x).is_some() { r = x.clone(); t = u; } }
-        let Some((text, center)) = value(&t, &r) else { return Ok(Outcome::Failed("its value could not be read".into())) };
+        // Very short words are missed now and then. The next press shows another one.
+        let (text, center) = value(&t, &r).unwrap_or((String::new(), 0.467));
         let now = which(&text, &goal.values);
         let start = *first.get_or_insert(now);
         if last.is_none() && goal.only_down && let Some(i) = now && i <= goal.to { return Ok(Outcome::Already(i)); }
-        if now == Some(goal.to) { return Ok(if last.is_none() { Outcome::Already(goal.to) } else { Outcome::Set(start) }); }
+        if now == Some(goal.to) { return Ok(if last.is_none() { Outcome::Already(goal.to) } else { Outcome::Set(start.or((goal.values.len() == 2).then_some(1 - goal.to.min(1)))) }); }
         if let Some((old, i)) = &last {
             if if now.is_some() || i.is_some() { now == *i } else { fold(&text) == *old } {
                 // At one end, or this way of pressing does nothing here.
@@ -211,9 +237,17 @@ fn enlarge(p: &Picture) -> Picture {
 }
 
 /// The game in front. Everything stops as soon as it is no longer there, or the user says so.
-pub struct Player<F: Fn() -> bool> { pub front: F, area: (i32, i32, i32, i32) }
-impl<F: Fn() -> bool> Player<F> {
-    pub fn new(front: F) -> Self { Self { front, area: win::front_area() } }
+pub struct Player<F: Fn() -> bool, S: Fn(&str)> { front: F, tell: S, area: (i32, i32, i32, i32), log: String, last: Option<Picture> }
+impl<F: Fn() -> bool, S: Fn(&str)> Player<F, S> {
+    pub fn new(front: F, tell: S) -> Self { Self { front, tell, area: win::front_area(), log: String::new(), last: None } }
+    /// Keeps what was read and pressed, for when a menu did not work out. It stays on this PC.
+    pub fn save_log(&self, dir: &std::path::Path) {
+        let _ = std::fs::write(dir.join("tune-menu.txt"), &self.log);
+        if let Some(p) = &self.last {
+            let rgb: Vec<u8> = p.bgra.chunks_exact(4).flat_map(|c| [c[2], c[1], c[0]]).collect();
+            let _ = image::save_buffer(dir.join("tune-menu.png"), &rgb, p.w, p.h, image::ExtendedColorType::Rgb8);
+        }
+    }
     fn capture(&self) -> Option<Picture> {
         use windows_sys::Win32::Graphics::Gdi::*;
         let (x, y, w, h) = self.area;
@@ -239,15 +273,19 @@ impl<F: Fn() -> bool> Player<F> {
     }
     fn act(&self, f: impl FnOnce()) { if (self.front)() { f(); } }
 }
-impl<F: Fn() -> bool> Game for Player<F> {
+impl<F: Fn() -> bool, S: Fn(&str)> Game for Player<F, S> {
     fn look(&mut self, larger: bool) -> Result<Vec<Text>, String> {
         if !(self.front)() { return Err("Stopped, because the game was no longer in front.".into()); }
         let p = self.capture().ok_or("The game's picture could not be read.")?;
-        read(&if larger { enlarge(&p) } else { p })
+        let t = read(&if larger { enlarge(&p) } else { Picture { w: p.w, h: p.h, bgra: p.bgra.clone() } });
+        self.last = Some(p);
+        if let Ok(t) = &t && self.log.len() < 400_000 { self.log += &format!("LOOK{}\n", t.iter().map(|t| format!(" [{:.3} {:.3} {}]", t.x, t.y, t.s)).collect::<String>()); }
+        t
     }
-    fn key(&mut self, k: Key) { self.act(|| win::press_scan(match k { Key::Left => 0x1E, Key::Right => 0x20, Key::Apply => 0x39, Key::Menu => 0x01 })); }
-    fn point(&mut self, x: f32, y: f32) { let a = self.area; self.act(|| win::point(a.0 + (x * a.2 as f32) as i32, a.1 + (y * a.3 as f32) as i32)); }
-    fn click(&mut self) { self.act(win::left_click); }
+    fn say(&mut self, s: &str) { self.log += &format!("SAY {s}\n"); (self.tell)(s); }
+    fn key(&mut self, k: Key) { self.log += &format!("KEY {k:?}\n"); self.act(|| win::press_scan(match k { Key::Left => 0x1E, Key::Right => 0x20, Key::Apply => 0x39, Key::Menu => 0x01, Key::Select => 0x21 })); }
+    fn point(&mut self, x: f32, y: f32) { self.log += &format!("POINT {x:.3} {y:.3}\n"); let a = self.area; self.act(|| win::point(a.0 + (x * a.2 as f32) as i32, a.1 + (y * a.3 as f32) as i32)); }
+    fn click(&mut self) { self.log += "CLICK\n"; self.act(win::left_click); }
     fn wheel(&mut self, down: bool) { self.act(|| win::mouse(0, 0, if down { -120 } else { 120 }, 0x0800)); }
     fn shape(&self) -> f32 { self.area.3 as f32 / self.area.2.max(1) as f32 }
 }
@@ -258,15 +296,20 @@ mod tests {
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point as at};
     const Q: [&str; 7] = ["Minimum", "Low", "Medium", "High", "Ultra", "Cinematic", "Max"];
     /// A menu that is drawn, read and worked like the real one.
-    struct Fake { rows: Vec<(&'static str, &'static str, Vec<&'static str>, usize, bool)>, tab: &'static str, focus: usize, top: usize, mouse: (f32, f32), open: bool, keys: bool, applied: Vec<usize> }
+    struct Fake { rows: Vec<(&'static str, &'static str, Vec<&'static str>, usize, bool)>, tab: &'static str, focus: usize, top: usize, mouse: (f32, f32), page: Page, way: Way, looks: usize, keys: bool, applied: Vec<usize> }
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Page { Game, Main, Others, Options, Settings }
+    /// How the settings are reached: straight, through one more page, with a confirming key, or not at all.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Way { Short, Long, Confirm, Lost }
     impl Fake {
         fn new() -> Self {
             let g = |n, at| ("Graphics", n, Q.to_vec(), at, true);
             let mut rows = vec![("Video", "Screen Mode", vec!["Fullscreen", "Borderless"], 1, true), ("Video", "Resolution", vec!["1280X720", "1920X1080"], 1, true), ("Video", "Upscale Mode", vec!["Off", "Intel XeSS 3.0", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.0", "NVIDIA DLSS 4.5 L", "AMD FSR Upscaling"], 2, true),
-                ("Video", "Upscale Resolution", vec!["DLAA", "Quality", "Balanced", "Performance", "Ultra Performance"], 1, true), ("Video", "NVIDIA DLSS Ray Reconstruction", vec!["Off", "On"], 0, true)];
+                ("Video", "Upscale Resolution", vec!["DLAA", "Quality", "Balanced", "Performance", "Ultra Performance"], 1, true), ("Video", "NVIDIA DLSS Ray Reconstruction", vec!["Off", "On"], 1, true)];
             rows.extend([g("Model Quality", 3), g("Texture Quality", 5), g("Shadow Quality", 2), g("Lighting Quality", 6), g("Reflection Quality", 2), g("Water Quality", 4), g("Foliage Density", 1), g("Volumetric Fog Quality", 5), g("Effect Quality", 5), g("Simulation Quality", 5), g("Post-processing Effect Quality", 4)]);
             rows[5 + 6].4 = false;
-            Self { rows, tab: "Video", focus: 0, top: 0, mouse: (0.0, 0.0), open: false, keys: true, applied: vec![] }
+            Self { rows, tab: "Video", focus: 0, top: 0, mouse: (0.0, 0.0), page: Page::Game, way: Way::Long, looks: 0, keys: true, applied: vec![] }
         }
         fn shown(&self) -> Vec<usize> { (0..self.rows.len()).filter(|&i| self.rows[i].0 == self.tab).skip(self.top).take(8).collect() }
         fn turn(&mut self, d: i32) { let r = &mut self.rows[self.focus]; if r.4 { r.3 = (r.3 as i32 + d).clamp(0, r.2.len() as i32 - 1) as usize; } }
@@ -285,8 +328,13 @@ mod tests {
                     x += f.h_advance(id);
                 }
             };
-            if !self.open { put("Health", 0.1, 0.9, false); return Picture { w, h, bgra }; }
+            if self.page == Page::Game { put("Health", 0.1, 0.9, false); return Picture { w, h, bgra }; }
             for (i, s) in ["Map", "Inventory", "Journal", "Skills", "Others"].iter().enumerate() { put(s, 0.08 + i as f32 * 0.085, 0.036, true); }
+            if self.page != Page::Settings {
+                if self.page == Page::Others { put(if self.way == Way::Lost { "Extras" } else if self.way == Way::Short { "Settings" } else { "Options" }, 0.08, 0.09, true); put("Notices", 0.165, 0.09, true); }
+                if self.page == Page::Options { put("Options", 0.08, 0.09, true); for (i, s) in ["Save/Load Game", "Settings", "Return to Title Screen"].iter().enumerate() { put(s, 0.1, 0.3 + i as f32 * 0.08, false); } }
+                return Picture { w, h, bgra };
+            }
             for (i, s) in ["Video", "Graphics", "Audio", "Input"].iter().enumerate() { put(s, 0.08 + i as f32 * 0.085, 0.09, true); }
             for (n, &i) in self.shown().iter().enumerate() { let (y, r) = (0.15 + n as f32 * 0.0535, &self.rows[i]); put(r.1, 0.057, y, false); put(r.2[r.3], 0.467, y, true); if i == self.focus { put("<", 0.383, y, true); put(">", 0.55, y, true); } }
             put("GPU:   18.30 ms", 0.7, 0.18, false);
@@ -295,11 +343,22 @@ mod tests {
         }
     }
     impl Game for Fake {
-        fn look(&mut self, larger: bool) -> Result<Vec<Text>, String> { let p = self.draw(); read(&if larger { enlarge(&p) } else { p }) }
-        fn key(&mut self, k: Key) { match k { Key::Menu => self.open = !self.open, Key::Apply => self.applied = self.rows.iter().map(|r| r.3).collect(), Key::Left if self.keys => self.turn(-1), Key::Right if self.keys => self.turn(1), _ => {} } }
+        fn look(&mut self, larger: bool) -> Result<Vec<Text>, String> { self.looks += 1; if self.way == Way::Lost && self.looks > 20 { self.page = Page::Settings; } let p = self.draw(); read(&if larger { enlarge(&p) } else { p }) }
+        fn key(&mut self, k: Key) { match k { Key::Menu => self.page = if self.page == Page::Game { Page::Main } else { Page::Game }, Key::Select => if self.page == Page::Options && (self.mouse.1 - 0.38).abs() < 0.03 { self.page = Page::Settings; }, Key::Apply => self.applied = self.rows.iter().map(|r| r.3).collect(), Key::Left if self.keys => self.turn(-1), Key::Right if self.keys => self.turn(1), _ => {} } }
         fn point(&mut self, x: f32, y: f32) { self.mouse = (x, y); if y > 0.12 { let n = ((y - 0.15) / 0.0535).round() as usize; if let Some(&i) = self.shown().get(n) { self.focus = i; } } }
         fn click(&mut self) {
             let (x, y) = self.mouse;
+            match self.page {
+                Page::Game => panic!("clicked into the game"),
+                p if p != Page::Settings => {
+                    if (y - 0.036).abs() < 0.02 && (x - 0.42).abs() < 0.03 { self.page = Page::Others; }
+                    else if p == Page::Others && (y - 0.09).abs() < 0.02 && x < 0.12 && self.way != Way::Lost { self.page = if self.way == Way::Short { Page::Settings } else { Page::Options }; }
+                    else if p == Page::Options && (y - 0.38).abs() < 0.03 { if self.way == Way::Long { self.page = Page::Settings; } }
+                    else if p == Page::Options && y > 0.2 { panic!("clicked something else at {x} {y}"); }
+                    return;
+                }
+                _ => {}
+            }
             if (y - 0.09).abs() < 0.02 { let i = ((x - 0.08) / 0.085).round() as usize; if i < 2 { self.tab = ["Video", "Graphics"][i]; self.top = 0; } }
             else if (x - 0.383).abs() < 0.02 { self.turn(-1); } else if (x - 0.55).abs() < 0.02 { self.turn(1); }
         }
@@ -311,18 +370,18 @@ mod tests {
     fn goals() -> Vec<Goal> {
         let q = ["Minimum", "Low", "Medium", "High", "Ultra", "Cinematic", "Maximum|Max"];
         vec![goal("Video", "Upscale Mode", &["NVIDIA DLSS 4.0", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.5 L"], 0), goal("Video", "Upscale Resolution", &["Ultra Performance", "Performance", "Balanced", "Quality", "DLAA|Native AA"], 1),
-            goal("Graphics", "Lighting Quality", &q, 4), goal("Graphics", "Shadow Quality", &q, 2), goal("Graphics", "Foliage Density", &q, 0), goal("Graphics", "Post-processing Effect Quality", &q, 1), goal("Graphics", "Displacement Scale", &q, 1)]
+            goal("Video", "NVIDIA DLSS Ray Reconstruction|AMD FSR Ray Regeneration", &["Off", "On"], 0), goal("Graphics", "Lighting Quality", &q, 4), goal("Graphics", "Shadow Quality", &q, 2), goal("Graphics", "Foliage Density", &q, 0), goal("Graphics", "Post-processing Effect Quality", &q, 1), goal("Graphics", "Displacement Scale", &q, 1)]
     }
 
     #[test]
     fn works_a_menu_by_reading_it() {
         // Keys first; a menu that ignores them is worked through its arrows.
-        for keys in [true, false] {
-            let mut f = Fake { keys, ..Fake::new() };
+        for (keys, way) in [(true, Way::Long), (false, Way::Short), (true, Way::Confirm), (true, Way::Lost)] {
+            let mut f = Fake { keys, way, ..Fake::new() };
             let mut done = vec![];
             run(&mut f, &goals(), &mut done).unwrap();
             let o: Vec<&Outcome> = done.iter().map(|d| &d.1).collect();
-            assert!(matches!(o[..], [Outcome::Set(Some(1)), Outcome::Set(Some(3)), Outcome::Set(Some(6)), Outcome::Already(2), Outcome::Failed(_), Outcome::Set(Some(4)), Outcome::Failed(_)]), "{o:?}");
+            assert!(matches!(o[..], [Outcome::Set(Some(1)), Outcome::Set(Some(3)), Outcome::Set(Some(1)), Outcome::Set(Some(6)), Outcome::Already(2), Outcome::Failed(_), Outcome::Set(Some(4)), Outcome::Failed(_)]), "{o:?}");
             let now = |l: &str| { let r = f.rows.iter().find(|r| r.1 == l).unwrap(); r.2[r.3] };
             assert_eq!([now("Upscale Mode"), now("Upscale Resolution"), now("Lighting Quality"), now("Shadow Quality"), now("Post-processing Effect Quality")], ["NVIDIA DLSS 4.0", "Performance", "Ultra", "Medium", "Low"]);
             // Nothing else was touched, and the menu's own Apply was used.
@@ -342,7 +401,7 @@ mod tests {
     #[ignore]
     fn reads_this_screen() {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F24};
-        let mut p = Player::new(|| true);
+        let mut p = Player::new(|| true, |_| {});
         let (a, t) = (std::time::Instant::now(), p.look(false));
         println!("area {:?}, {} texts in {} ms", p.area, t.unwrap().len(), a.elapsed().as_millis());
         // F24 is on no keyboard and does nothing.
