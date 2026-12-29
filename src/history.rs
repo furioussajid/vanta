@@ -328,6 +328,8 @@ pub fn day_text(t: i64) -> String {
 pub fn date_text(t: i64) -> String { let (y, m, d) = civil(t.div_euclid(86400)); format!("{d} {} {y}", MONTHS[m as usize - 1]) }
 /// "19:58" by this PC's clock.
 pub fn clock_text(t: i64) -> String { let s = (t + shift(t)).rem_euclid(86400); format!("{:02}:{:02}", s / 3600, s / 60 % 60) }
+/// "14 March 2026 19:58" by this PC's clock.
+pub fn stamp_text(t: i64) -> String { format!("{} {}", date_text(t + shift(t)), clock_text(t)) }
 /// "92 h", "3.5 h" or "25 min".
 pub fn length_text(m: u32) -> String { match m { 0 => "0 min".into(), 1..60 => format!("{m} min"), 60..600 => { let s = format!("{:.1}", m as f32 / 60.0); format!("{} h", s.trim_end_matches(".0")) } _ => format!("{} h", (m as f32 / 60.0).round()) } }
 

@@ -127,6 +127,7 @@ impl App {
             numbers(ui, t, s.before.as_ref(), s.after.as_ref(), s.target);
             if !s.note.is_empty() { ui.add_space(4.0); ui.label(&s.note); }
             ui.add_space(8.0);
+            if !s.read.is_empty() { t.dim(ui, format!("{} {}", tuner::basis(s, 99), tuner::BASIS)); ui.add_space(8.0); }
             changes(ui, t, &s.changes, &s.done);
             if !s.tips.is_empty() {
                 tips(ui, t, &s.tips);

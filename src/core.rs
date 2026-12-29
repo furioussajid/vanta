@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::{P
 pub enum Cmd {
     Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit, Sync, UpdateCheck, Update,
     FlushDns, ReconnectWifi, Rescan, Setup, SetKey { key: String }, NewPhoneCode, Usb,
-    Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneSwap, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
+    Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneSwap, TuneOld, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
     /// Only in the hidden test mode.
     TuneTry { shot: crate::tune::Shot, id: String, exe: String, ai: bool },
     DeleteReport { id: String }, DeleteClip { path: String },
@@ -72,7 +72,7 @@ impl Core {
     pub fn config(&self) -> Config { self.cfg.read().unwrap().clone() }
     pub fn notify(&self, s: impl Into<String>) { let mut l = self.live.write().unwrap(); l.notice = s.into(); l.notice_id += 1; }
     pub fn overlay_visible(&self) -> bool { self.now() < self.preview.load(Relaxed) || self.overlay_on.load(Relaxed) && self.game_front.load(Relaxed) }
-    fn show_card(&self) { *self.card_seen.lock().unwrap() = None; }
+    pub fn show_card(&self) { *self.card_seen.lock().unwrap() = None; }
     /// The tuning card, while the game is in front and nobody hid it.
     pub fn card(&self, own: &[&str]) -> Option<crate::tuner::Card> {
         use crate::tuner::Stage;
@@ -158,6 +158,7 @@ impl Core {
             Cmd::UpdateCheck => self.update_check(true),
             Cmd::Update => self.update_now()?,
             Cmd::TuneSwap => { self.show_card(); if let Err(e) = self.tune_swap() { self.say_on_screen(e.clone(), false); return Err(e); } }
+            Cmd::TuneOld => { self.show_card(); if let Err(e) = self.tune_restart(crate::tuner::Restart::Back) { self.say_on_screen(e.clone(), false); return Err(e); } }
             Cmd::TuneKey => {
                 // Without the card in view the key does the plain thing: measure.
                 let (seen, t) = (self.card(&[]).is_some(), self.live.read().unwrap().tune.clone());

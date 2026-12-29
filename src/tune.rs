@@ -36,7 +36,7 @@ impl Doc {
         if fs::metadata(&self.path)?.permissions().readonly() { return Err(io::Error::other("the settings file is read-only")); }
         let tmp = self.path.with_extension("vanta-tmp");
         fs::write(&tmp, self.bytes())?;
-        fs::rename(&tmp, &self.path).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
+        put(&tmp, &self.path).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
     }
 
     fn find(&self, group: &str, key: &str) -> Option<Range<usize>> {
@@ -564,6 +564,55 @@ impl Profile {
         Some(Change { name: "Frame rate limit".into(), from: format!("{now:.0}"), to: if v == 0 { "None".into() } else { v.to_string() }, why: "It held the game below your screen's speed".into(), edits: vec![Edit { group: l.group.clone(), key: l.key.clone(), old: old.into(), new: text }], menu: String::new() })
     }
     pub fn extra(&self) -> Vec<Edit> { self.edits(&self.also) }
+
+    /// What the file says, the heavy settings first. Only what is really written there.
+    pub fn reading(&self) -> Vec<(String, String)> {
+        let preset = self.doc.preset().filter(|p| NAMED.contains(p));
+        let mut l: Vec<_> = self.ladders.iter().filter(|l| l.sure && (preset.is_none() || !l.id.ends_with("LevelSelect") || self.doc.text.contains(&format!("Name=\"{}\"", l.id)))).collect();
+        l.sort_by_key(|l| match l.kind { Kind::Light => 0, Kind::Shadows => 1, Kind::Distance => 2, Kind::Upscale => 3, Kind::Rays => 4, Kind::Textures => 5, _ => 6 });
+        preset.map(|p| ("Preset".to_string(), p.to_string())).into_iter().chain(l.into_iter().map(|l| (l.name.clone(), l.steps[l.at].label.clone()))).collect()
+    }
+    /// Where each setting stands, to notice later that the game has saved something else.
+    pub fn places(&self) -> Vec<(String, usize)> { self.ladders.iter().map(|l| (l.id.clone(), l.at)).collect() }
+    /// Settings that now stand higher than when the list was made, and not because the list asked for it.
+    /// Then the list was made from an old file. Lower values are the user's own way to tune.
+    pub fn raised(&self, was: &[(String, usize)], asked: &[(String, usize)]) -> Vec<String> {
+        let find = |l: &[(String, usize)], id: &str| l.iter().find(|x| x.0 == id).map(|x| x.1);
+        // Another DLSS version brings its own sharpness along.
+        let model = self.ladders.iter().any(|l| l.kind == Kind::Model && find(asked, &l.id).is_some());
+        self.ladders.iter().filter(|l| l.sure && l.id != RECONSTRUCTION && !(model && l.kind == Kind::Upscale))
+            .filter(|l| find(was, &l.id).is_some_and(|w| l.at > w) && find(asked, &l.id) != Some(l.at)).map(|l| l.id.clone()).collect()
+    }
+    /// The same changes with the old values the file has now, so undo brings back what was really there.
+    pub fn fresh(&self, mut all: Vec<Change>) -> Vec<Change> {
+        for c in &mut all {
+            let mut other = false;
+            for e in &mut c.edits { let now = self.doc.get(&e.group, &e.key).unwrap_or_default(); if !same(now, &e.old) { e.old = now.into(); other = true; } }
+            if other && let Some(l) = self.ladders.iter().find(|l| l.name == c.name && l.sure) { c.from = l.steps[l.at].label.clone(); }
+        }
+        all
+    }
+}
+/// Moves the finished file into place. A virus scanner may hold a new file for a moment, so it is tried for up to two seconds.
+fn put(tmp: &Path, to: &Path) -> io::Result<()> {
+    let mut left = 20;
+    loop {
+        match fs::rename(tmp, to) {
+            Err(e) if left > 0 && matches!(e.raw_os_error(), Some(5 | 32)) => { left -= 1; std::thread::sleep(std::time::Duration::from_millis(100)); }
+            r => return r,
+        }
+    }
+}
+/// When a file was last written, in seconds since 1970.
+pub fn saved(file: &Path) -> i64 { fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64) }
+/// The first `n` values that were read, as one line.
+pub fn read_text(all: &[(String, String)], n: usize) -> String { all.iter().take(n).map(|(a, b)| format!("{a} {b}")).collect::<Vec<_>>().join(", ") }
+/// A short diary of tuning on this PC, to find out later what went wrong.
+pub fn diary(line: &str) {
+    use std::io::Write;
+    let f = config::data_dir().join("tune.log");
+    if fs::metadata(&f).is_ok_and(|m| m.len() > 200_000) { let _ = fs::rename(&f, f.with_extension("old.log")); }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(f) { let _ = writeln!(f, "{} {line}", crate::history::stamp_text(crate::history::now())); }
 }
 
 // ---- writing and undoing --------------------------------------------------
@@ -619,7 +668,7 @@ pub fn undo(id: &str) -> Result<usize, String> {
     let whole = folder(id).join(WHOLE);
     if let Ok(b) = fs::read(&whole) {
         let tmp = path.with_extension("vanta-tmp");
-        fs::write(&tmp, b).and_then(|_| fs::rename(&tmp, path)).map_err(|e| format!("The settings file could not be written: {e}"))?;
+        fs::write(&tmp, b).and_then(|_| put(&tmp, path)).map_err(|e| format!("The settings file could not be written: {e}"))?;
         let _ = fs::remove_file(&whole);
     } else { write(id, path, &back)?; }
     // The next first change starts from here.
@@ -754,6 +803,38 @@ mod tests {
         let mut d = doc("w.xml", b"<A>\n<EngineOptionGraphics Name=\"g\" T=\"x\">\n</EngineOptionGraphics>\n</A>");
         let old = d.text.clone();
         assert!(d.set("@_select", "_waterQualityLevelSelect", "Low") && d.drop_line("_waterQualityLevelSelect") && d.text == old);
+    }
+    #[test]
+    fn a_file_held_for_a_moment_is_still_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut d = doc("h.xml", CRIMSON.as_bytes());
+        d.path = std::env::temp_dir().join(format!("vanta-hold-{}.xml", std::process::id()));
+        fs::write(&d.path, "x").unwrap();
+        let hold = fs::OpenOptions::new().read(true).share_mode(0).open(&d.path).unwrap();
+        let t = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(400)); drop(hold); });
+        d.save().unwrap();
+        t.join().unwrap();
+        assert_eq!(fs::read(&d.path).unwrap(), CRIMSON.as_bytes());
+        fs::remove_file(&d.path).unwrap();
+    }
+    /// The game saved a preset only after the list was made.
+    #[test]
+    fn an_old_file_is_noticed() {
+        let old = crimson(doc("o.xml", CRIMSON.as_bytes()), true);
+        let new = crimson(doc("n.xml", PRESET.as_bytes()), true);
+        let at = |n: &str| (n.to_string(), 2usize);
+        assert_eq!(read_text(&new.reading(), 2), "Preset Ultra, Upscaling Quality");
+        assert!(read_text(&old.reading(), 2) == "Lighting Cinematic, Shadows Medium" && !old.reading().iter().any(|r| r.0 == "Water"));
+        assert!(new.raised(&old.places(), &[]).contains(&"_shadowQualityLevelSelect".to_string()));
+        assert!(old.raised(&old.places(), &[]).is_empty() && old.raised(&new.places(), &[at("_lightingQualityLevelSelect")]).iter().all(|r| r != "_shadowQualityLevelSelect"));
+        // Doing what the list says is no surprise, and lowering more than it says is fine too.
+        let low = crimson(doc("l.xml", CRIMSON.replace("\"Cinematic\"", "\"Low\"").as_bytes()), true);
+        assert!(low.raised(&old.places(), &[at("_lightingQualityLevelSelect")]).is_empty());
+        assert!(old.raised(&low.places(), &[("_lightingQualityLevelSelect".into(), 5), ("_postProcessingQualityLevelSelect".into(), 5)]).is_empty());
+        // Undo has to bring back what was in the file at the end, not what the list was made from.
+        let c = old.changes(&old.ladders.iter().map(|l| if l.name == "Lighting" { 2 } else { l.at }).collect::<Vec<_>>(), &BTreeMap::new());
+        let f = low.fresh(c.clone());
+        assert_eq!((c[0].from.as_str(), f[0].from.as_str(), f[0].edits[0].old.as_str(), f[0].to.as_str()), ("Cinematic", "Low", "Low", "Medium"));
     }
     #[test]
     fn advice_for_a_slow_game_never_raises() {

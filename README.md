@@ -65,7 +65,8 @@ To remove Vanta, open Windows Settings, Apps. Settings, reports and clips are ke
 | Key | Action |
 | --- | --- |
 | Alt+F7 | Tune the running game, then the next step shown on the card |
-| Alt+F5 | While the tuning card offers it: let Vanta change the settings file and restart the game |
+| Alt+F5 | While the tuning card offers it: let Vanta set the list in the settings file and restart the game |
+| Alt+Shift+F5 | After a slower result: put the old settings back and restart the game |
 | Alt+F6 | Hide the tuning card |
 | Alt+F8 | Start or stop a benchmark |
 | Alt+F9 | Show or hide the overlay |
