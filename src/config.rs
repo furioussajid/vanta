@@ -12,15 +12,30 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn load<T: DeserializeOwned>(name: &str) -> Option<T> {
-    serde_json::from_slice(&fs::read(data_dir().join(name)).ok()?).ok()
+    let path = data_dir().join(name);
+    let b = fs::read(&path).ok()?;
+    let v = serde_json::from_slice(&b).ok();
+    // A damaged file is kept beside the new one, instead of being lost with the next save.
+    if v.is_none() && !b.is_empty() { let bad = path.with_extension("bad.json"); if !bad.exists() { let _ = fs::write(bad, b); } }
+    v
 }
 
 /// Writes through a temp file so a crash cannot leave half a file behind.
 pub fn save<T: Serialize>(name: &str, value: &T) -> io::Result<()> {
     let path = data_dir().join(name);
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    fs::rename(tmp, path)
+    // Two threads or two parts of Vanta may save at the same moment, so each writes to a file of its own.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let done = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut f, &serde_json::to_vec_pretty(value)?)?;
+        // On the drive before the old one is replaced, or a power cut leaves an empty file.
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &path)
+    })();
+    if done.is_err() { let _ = fs::remove_file(&tmp); }
+    done
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -264,5 +279,21 @@ impl Config {
         self.backdrop_strength = self.backdrop_strength.clamp(0.1, 1.0);
         self.ui_scale = self.ui_scale.clamp(0.8, 1.4);
         if self.phone_port < 1024 { self.phone_port = 47800; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saves_at_the_same_moment_do_not_collide() {
+        let name = format!("test-save-{}.json", std::process::id());
+        std::thread::scope(|s| for i in 0..8 { let n = &name; s.spawn(move || for k in 0..20 { save(n, &vec![i * 100 + k; 500]).unwrap(); let v: Vec<i32> = load(n).unwrap(); assert!(v.len() == 500 && v.iter().all(|x| *x == v[0])); }); });
+        // A damaged file is not thrown away.
+        fs::write(data_dir().join(&name), b"{ half").unwrap();
+        assert!(load::<Vec<i32>>(&name).is_none());
+        let bad = data_dir().join(&name).with_extension("bad.json");
+        assert_eq!(fs::read(&bad).unwrap(), b"{ half");
+        let _ = (fs::remove_file(bad), fs::remove_file(data_dir().join(&name)));
     }
 }

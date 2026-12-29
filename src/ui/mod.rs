@@ -56,9 +56,19 @@ impl Api {
         let v: serde_json::Value = config::load("runtime.json")?;
         Some(Self { agent: crate::assistant::agent(5), base: format!("http://127.0.0.1:{}", v["port"]), token: v["token"].as_str()?.into() })
     }
-    fn get<T: DeserializeOwned>(&self, p: &str) -> Option<T> {
+    fn text(&self, p: &str) -> Option<Vec<u8>> {
         let mut r = self.agent.get(format!("{}{p}", self.base)).header("X-Vanta", &self.token).call().ok()?;
-        serde_json::from_reader(r.body_mut().as_reader()).ok()
+        let mut b = vec![];
+        std::io::Read::read_to_end(&mut r.body_mut().as_reader(), &mut b).ok()?;
+        (r.status() == 200).then_some(b)
+    }
+    /// The answer, unless it is the same as last time.
+    fn news<T: DeserializeOwned>(&self, p: &str, last: &mut Vec<u8>) -> Option<T> {
+        let b = self.text(p)?;
+        if b == *last { return None; }
+        let v = serde_json::from_slice(&b).ok()?;
+        *last = b;
+        Some(v)
     }
     /// Asks Gemini through the background part, which holds the key.
     fn ask(question: &str, game: Option<&str>) -> Result<String, String> {
@@ -165,10 +175,15 @@ fn merge(old: &mut Vec<RunningApp>, new: Vec<RunningApp>) {
 }
 
 fn poll(d: Arc<Mutex<Data>>, ctx: Context, page: Arc<AtomicU8>, hidden: Arc<AtomicBool>, fast: Arc<AtomicBool>) {
-    // Behind another window, once a second is enough: the sensors are read that often.
-    let pause = || if fast.load(Relaxed) { 120 } else if ctx.input(|i| i.focused) { 500 } else { 1000 };
+    // Pages with live values. The others are drawn again only when something they show has changed.
+    let lively = |p: u8| [Page::Play, Page::Live, Page::Tune, Page::Overlay, Page::Benchmark, Page::Network, Page::SetOverlay].iter().any(|x| *x as u8 == p);
+    // Behind another window, once a second is enough: the sensors are read that often. During a game even less will do.
+    let pause = |game: bool| if fast.load(Relaxed) { 120 } else if ctx.input(|i| i.focused) { 500 } else if game && !lively(page.load(Relaxed)) { 2000 } else { 1000 };
+    // The answers of last time, and what the window shows of the live state apart from the values that always move.
+    let (mut state, mut games, mut calm, mut drawn) = (vec![], vec![], String::new(), Instant::now());
     let (mut api, mut revs, mut n, mut misses): (Option<Api>, _, u32, u32) = (None, None, 0, 0);
     let mut met = false;
+    let (mut playing, mut conf): (bool, Option<Config>) = (false, None);
     let mut stamp = vec![];
     loop {
         // Vanta takes this file away when it quits. After a crash it stays.
@@ -179,37 +194,66 @@ fn poll(d: Arc<Mutex<Data>>, ctx: Context, page: Arc<AtomicU8>, hidden: Arc<Atom
             std::process::exit(0);
         }
         if api.is_none() { api = Api::connect(); revs = None; }
-        let live = api.as_ref().and_then(|a| a.get::<Live>(if hidden.load(Relaxed) { "/api/state?minimized" } else { "/api/state" }));
-        if let (Some(a), Some(l)) = (&api, live) {
+        let mut news = false;
+        let answer = api.as_ref().and_then(|a| a.text(if hidden.load(Relaxed) { "/api/state?minimized" } else { "/api/state" }));
+        // The same answer as last time needs no reading.
+        let live = match answer { Some(b) if b == state => Some(None), Some(b) => serde_json::from_slice::<Live>(&b).ok().map(|l| { state = b; Some(l) }), None => None };
+        if let (Some(a), Some(new)) = (&api, live) {
+            let (reports_rev, clips_rev, game) = match &new { Some(l) => (l.reports_rev, l.clips_rev, l.game.is_some()), None => { let d = d.lock().unwrap(); (d.live.reports_rev, d.live.clips_rev, d.live.game.is_some()) } };
+            playing = game;
             misses = 0;
             met = true;
             let is = |p: Page| page.load(Relaxed) == p as u8;
-            if revs != Some((l.reports_rev, l.clips_rev)) {
-                revs = Some((l.reports_rev, l.clips_rev));
-                let (r, c) = (a.get("/api/reports"), a.get("/api/clips"));
+            if revs != Some((reports_rev, clips_rev)) {
+                revs = Some((reports_rev, clips_rev));
+                news = true;
+                let (r, c) = (a.news("/api/reports", &mut vec![]), a.news("/api/clips", &mut vec![]));
                 let mut d = d.lock().unwrap(); if let Some(r) = r { d.reports = r; } if let Some(c) = c { d.clips = c; }
             }
-            if n % 4 == 0 { let (c, g): (Option<Config>, _) = (a.get("/api/config"), a.get("/api/games")); let ready = c.as_ref().map(|c| helper::ready(c.phone_port)); let mut d = d.lock().unwrap(); if let Some(r) = ready { d.ready = r; } d.cfg = c; if let Some(g) = g { d.games = g; } }
+            if n % 4 == 0 {
+                // Always read: the window takes over what the background part really saved.
+                let (c, g): (Option<Config>, Option<Vec<Game>>) = (a.news("/api/config", &mut vec![]), a.news("/api/games", &mut games));
+                let ready = c.as_ref().map(|c| helper::ready(c.phone_port));
+                let mut d = d.lock().unwrap();
+                news |= g.is_some() || c.is_some() && c != conf || ready.is_some_and(|r| r != d.ready);
+                if let Some(r) = ready { d.ready = r; }
+                if c.is_some() { conf = c.clone(); }
+                d.cfg = c;
+                if let Some(g) = g { d.games = g; }
+            }
             // Read once at the start, then again when Galaxy or our own log changed.
             if stamp.is_empty() || (is(Page::Library) || is(Page::Past)) && n % 10 == 0 {
                 let s = History::stamp();
                 thread::spawn(crate::epic::update);
-                if s != stamp { stamp = s; let h = Arc::new(History::load()); d.lock().unwrap().history = h; }
+                if s != stamp { stamp = s; let h = Arc::new(History::load()); d.lock().unwrap().history = h; news = true; }
             }
-            if is(Page::Boost) && n % 6 == 0 { let (v, s) = (a.get("/api/apps"), a.get("/api/services")); let mut d = d.lock().unwrap(); if let Some(v) = v { merge(&mut d.apps, v); } if let Some(s) = s { d.services = s; } }
-            if is(Page::Phone) && n % 6 == 0 { let v: Option<serde_json::Value> = a.get("/api/phone"); d.lock().unwrap().phone_url = v.and_then(|v| v["url"].as_str().map(String::from)); }
+            if is(Page::Boost) && n % 6 == 0 { news = true; let (v, s) = (a.news("/api/apps", &mut vec![]), a.news("/api/services", &mut vec![])); let mut d = d.lock().unwrap(); if let Some(v) = v { merge(&mut d.apps, v); } if let Some(s) = s { d.services = s; } }
+            if is(Page::Phone) && n % 6 == 0 { news = true; let v: Option<serde_json::Value> = a.news("/api/phone", &mut vec![]); d.lock().unwrap().phone_url = v.and_then(|v| v["url"].as_str().map(String::from)); }
             let mut d = d.lock().unwrap();
-            d.live = l;
+            news |= !d.online;
             d.online = true;
+            if let Some(l) = new {
+                let mut still = l.clone();
+                (still.hw, still.net, still.frame_graph, still.latency, still.bottleneck) = Default::default();
+                (still.fps, still.low1, still.session_secs) = (0.0, 0.0, 0.0);
+                let now = serde_json::to_string(&still).unwrap_or_default();
+                news |= now != calm || lively(page.load(Relaxed));
+                calm = now;
+                d.live = l;
+            }
         } else {
             api = None;
             misses += 1;
-            d.lock().unwrap().online = false;
+            news = std::mem::replace(&mut d.lock().unwrap().online, false);
             // Opened without the background part running, or while an old one was still closing.
             if misses % 8 == 4 && misses < 60 { spawn_self("--background"); }
         }
         n = n.wrapping_add(1);
-        if hidden.load(Relaxed) { thread::sleep(Duration::from_secs(3)); } else { ctx.request_repaint(); thread::sleep(Duration::from_millis(pause())); }
+        if hidden.load(Relaxed) { thread::sleep(Duration::from_secs(3)); } else {
+            // Dates and the like still move on without any news.
+            if news || drawn.elapsed() > Duration::from_secs(4) { drawn = Instant::now(); ctx.request_repaint_after(Duration::from_millis(1)); }
+            thread::sleep(Duration::from_millis(pause(playing)));
+        }
     }
 }
 
@@ -302,6 +346,7 @@ impl window::Pages for App {
 
         if let Some((s, at)) = &self.toast {
             if at.elapsed().as_secs() < 5 {
+                ctx.request_repaint_after(Duration::from_millis(5010).saturating_sub(at.elapsed()));
                 Area::new(Id::unique("toast")).anchor(Align2::RIGHT_TOP, [-28.0, 84.0]).order(Order::Foreground).show(&ctx, |ui| {
                     Frame::new().fill(ui.visuals().window_fill).stroke(Stroke::new(1.0, t.accent)).corner_radius(t.radius.min(10)).inner_margin(14).show(ui, |ui| { ui.set_max_width(420.0); ui.label(s); });
                 });

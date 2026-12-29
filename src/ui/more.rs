@@ -8,14 +8,15 @@ impl Found {
     /// The game's file holds exactly this setup.
     fn uses(&self, k: &Pick) -> bool {
         let here = |at: Vec<usize>| self.profile.as_ref().is_some_and(|p| p.ladders.iter().zip(at).all(|(l, a)| l.at == a));
-        match k { Pick::Goal(g) => self.profile.as_ref().zip(self.ready.iter().find(|r| r.goal == *g)).is_some_and(|(p, r)| here(known::places(p, &r.at))), Pick::Ai => self.used.as_deref() == Some(known::AI), Pick::Saved(n) => self.used.as_ref() == Some(n), Pick::Own => false }
+        match k { Pick::Goal(g) => self.profile.as_ref().zip(self.ready.iter().find(|r| r.goal == *g)).is_some_and(|(p, r)| here(known::places(p, &r.at))), Pick::Ai => self.used.iter().any(|u| u == known::AI), Pick::Saved(n) => self.used.contains(n), Pick::Own => false }
     }
 }
 /// What is read from the disk for one game, away from the drawing.
 #[derive(Clone, Default)]
 struct Found { setups: Vec<Setup>, /// The settings file. None: Vanta does not know it or leaves it alone.
     profile: Option<Arc<Profile>>, /// A measured session: speed, places of its settings, and when.
-    base: Option<(Shot, Vec<usize>, i64)>, scale: f32, hz: f32, ready: Vec<Ready>, used: Option<String>, warn: Option<String>, /// Vanta may not write to the file, or the game has protection.
+    base: Option<(Shot, Vec<usize>, i64)>, scale: f32, hz: f32, ready: Vec<Ready>, /// Setups whose values the file holds, and whether a test would improve the AI preset.
+    used: Vec<String>, on_ai: bool, warn: Option<String>, /// Vanta may not write to the file, or the game has protection.
     stop: bool, protected: bool, saves: Option<PathBuf>, copies: Vec<Copy>, points: Vec<Point> }
 #[derive(Default)]
 pub struct Shown { id: String, looked: Option<Instant>, busy: Arc<Mutex<bool>>, found: Arc<Mutex<Option<Found>>>, name: String, dir: Option<String>, ask: Option<String>,
@@ -24,7 +25,8 @@ pub struct Shown { id: String, looked: Option<Instant>, busy: Arc<Mutex<bool>>, 
     /// A question to the AI is on its way: its text, when it was asked, and whether Vanta has begun on it.
     wish: String, asked: bool, since: i64, seen: bool, ended: Option<Instant>,
     /// What the AI aims for, whether missing setups were asked for, and the age of the setup that is shown.
-    aim: Goal, filled: bool, from: i64, /// Height of the list, kept free while the AI works, so the page does not jump.
+    aim: Goal, filled: bool, /// The setup in use was chosen when the page opened.
+    chosen: bool, from: i64, /// Height of the list, kept free while the AI works, so the page does not jump.
     tall: f32 }
 #[derive(Clone, PartialEq)]
 enum Pick { Goal(Goal), Ai, Own, Saved(String) }
@@ -36,7 +38,8 @@ fn look(g: &Game, cfg: &Config, protected: bool) -> Found {
     let setups = known::setups(&g.id);
     let check = p.as_ref().map(|p| known::state(&g.id, p)).unwrap_or_default();
     Found {
-        used: p.as_ref().and_then(|p| setups.iter().find(|s| s.changes(p).is_empty()).map(|s| s.name.clone())),
+        used: p.as_ref().map(|p| setups.iter().filter(|s| !s.values.is_empty() && s.changes(p).is_empty()).map(|s| s.name.clone()).collect()).unwrap_or_default(),
+        on_ai: p.as_ref().is_some_and(|p| known::on_ai(&g.id, p)),
         warn: check.text(), stop: check.stop, protected, base: p.as_ref().and_then(|p| known::base(g, p).map(|b| (b.shot, b.places(p), b.when))), scale: known::scale(&g.id).unwrap_or(1.0), hz: win::screen_hz(0), ready: known::get(&g.id).map(|k| k.ready).unwrap_or_default(), profile: p.map(Arc::new), setups,
         saves: saves::find(g, &exe, cfg), copies: saves::list(&g.id), points: trend::of(&trend::all(), g),
     }
@@ -104,6 +107,8 @@ impl App {
         }
         // Setups that are missing are worked out once, by the part of Vanta that keeps them.
         if f.profile.is_some() && f.ready.len() < 3 && !s.filled { s.filled = true; self.cmd(Cmd::SetupFill { id: g.id.clone() }); s.again(); }
+        // The page opens with the setup that is in use.
+        if !std::mem::replace(&mut s.chosen, true) && f.on_ai { s.pick = Pick::Ai; }
         let playing = d.live.game.as_ref() == Some(&g.name);
         let cap = f.profile.as_ref().and_then(|p| p.cap);
         let title = |k: &Pick| match k {
@@ -162,7 +167,11 @@ impl App {
         if asking || s.asked { ui.horizontal(|ui| { ui.spinner(); ui.label("Gemini is choosing the settings. This can take a minute."); }); ui.add_space((s.tall - 40.0).max(0.0)); return; }
         if d.live.ask_game == g.id && !d.live.ask_error.is_empty() { ui.label(RichText::new(format!("Gemini gave no list. {}", d.live.ask_error)).color(WARM)); }
         match have {
-            Some(x) => t.dim(ui, format!("Made {}, {}, for {:.0} FPS. Asking again replaces it.", day_text(x.when).to_lowercase(), crate::history::clock_text(x.when), x.fps)),
+            Some(x) => {
+                let at = |v: i64| format!("{}, {}", day_text(v).to_lowercase(), crate::history::clock_text(v));
+                t.dim(ui, format!("Made {}, for {:.0} FPS. Asking again replaces it.", at(x.when), x.fps));
+                if x.tested > 0 { ui.label(RichText::new(match &x.shot { Some(s) => format!("Improved by the test in the game {}: {:.0} FPS, 1% low {:.0}.", at(x.tested), s.fps, s.low1), None => format!("Improved by the test in the game {}. Measure again to confirm it.", at(x.tested)) }).color(t.accent)); }
+            }
             None => t.dim(ui, "Press Ask AI, and Gemini fills this preset with the best settings for this game on your PC. You need not write anything."),
         }
         field(ui, TextEdit::singleline(&mut s.wish).hint_text("A wish for the AI, if you have one").char_limit(200).desired_width(370.0));
@@ -186,8 +195,9 @@ impl App {
             Pick::Ai if saved.is_none_or(|x| x.values.is_empty()) => return,
             _ => {}
         }
-        if s.at.as_ref().is_none_or(|a| a.len() != l.len()) || s.from != ready.map_or(0, |r| r.when) {
-            s.from = ready.map_or(0, |r| r.when);
+        let from = ready.map_or(0, |r| r.when) + saved.map_or(0, |x| x.when.max(x.tested));
+        if s.at.as_ref().is_none_or(|a| a.len() != l.len()) || s.from != from {
+            s.from = from;
             s.at = Some(match (ready, saved) {
                 (Some(r), _) => known::places(p, &r.at),
                 (_, Some(x)) => x.places(p),
@@ -243,7 +253,9 @@ impl App {
                 }
             }
         });
-        if ready.is_some() { test(ui, self, false); }
+        // The test always improves the setup in use, and the page says which one that is.
+        if ready.is_some() && f.on_ai { t.dim(ui, "The AI preset is in use, so a test in the game improves that one. Press Use here first to test this list."); }
+        else if ready.is_some() || s.pick == Pick::Ai && f.on_ai { test(ui, self, false); }
         // The AI preset may be changed. Everything else keeps its values, and the change becomes a custom list.
         if edited && s.pick != Pick::Ai { s.pick = Pick::Own; s.from = 0; }
     }

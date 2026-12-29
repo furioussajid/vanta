@@ -1,6 +1,6 @@
 //! The window itself: takes input, runs the pages, and hands Windows a finished picture the way
 //! ordinary desktop programs do. OpenGL and other graphics card windows flickered on real PCs.
-use super::raster::{Area, Painter, changed};
+use super::raster::{Area, Painter, changed, within};
 use egui::{Context, RawInput, TexturesDelta, Ui, ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo, epaint::ClippedShape};
 use egui_winit::{ActionRequested, State};
 use std::{ptr::null_mut, time::{Duration, Instant}};
@@ -30,8 +30,10 @@ impl Drop for Canvas { fn drop(&mut self) { unsafe { SelectObject(self.dc, self.
 
 struct Open { window: Window, hwnd: HWND, state: State, info: ViewportInfo, canvas: Option<Canvas>, shown: Option<(Vec<ClippedShape>, f32)>, actions: Vec<ActionRequested>, visible: bool }
 type Start<P> = Box<dyn FnOnce(&Context) -> P>;
-struct Runner<P> { ctx: Context, builder: ViewportBuilder, start: Option<Start<P>>, pages: Option<P>, open: Option<Open>, painter: Painter, deltas: TexturesDelta, next: Option<Instant>, last: Instant, gap: Duration, /// For tests: the window stays hidden and its picture goes to this file.
-    snap: Option<std::ffi::OsString>, unsaved: bool, saved: Instant }
+struct Runner<P> { ctx: Context, builder: ViewportBuilder, start: Option<Start<P>>, pages: Option<P>, open: Option<Open>, painter: Painter, deltas: TexturesDelta, next: Option<Instant>, last: Instant, gap: Duration, /// Time between two refreshes of the screen.
+    tick: Duration, /// For tests: the window stays hidden and its picture goes to this file.
+    snap: Option<std::ffi::OsString>, unsaved: bool, saved: Instant, /// For tests: what each picture cost.
+    cost: Vec<[f32; 3]> }
 
 /// Opens the window and returns when it is closed.
 pub fn run<P: Pages>(builder: ViewportBuilder, start: impl FnOnce(&Context) -> P + 'static) {
@@ -39,7 +41,7 @@ pub fn run<P: Pages>(builder: ViewportBuilder, start: impl FnOnce(&Context) -> P
     let ctx = Context::default();
     let proxy = el.create_proxy();
     ctx.set_request_repaint_callback(move |i| if let Some(t) = Instant::now().checked_add(i.delay) { let _ = proxy.send_event(t); });
-    let _ = el.run_app(&mut Runner { ctx, builder, start: Some(Box::new(start)), pages: None, open: None, painter: Painter::default(), deltas: TexturesDelta::default(), next: None, last: Instant::now(), gap: Duration::from_millis(8), snap: std::env::var_os("VANTA_SNAP"), unsaved: false, saved: Instant::now() });
+    let _ = el.run_app(&mut Runner { ctx, builder, start: Some(Box::new(start)), pages: None, open: None, painter: Painter::default(), deltas: TexturesDelta::default(), next: None, last: Instant::now(), gap: Duration::from_millis(8), tick: Duration::from_millis(16), snap: std::env::var_os("VANTA_SNAP"), unsaved: false, saved: Instant::now(), cost: vec![] });
 }
 
 impl<P: Pages> Runner<P> {
@@ -74,6 +76,8 @@ impl<P: Pages> Runner<P> {
         }
         self.deltas.append(std::mem::take(&mut out.textures_delta));
 
+        let laid = begun.elapsed();
+        let mut drawn = 0.0;
         let size = o.window.inner_size();
         let (w, h) = (size.width as i32, size.height as i32);
         if w > 0 && h > 0 && o.window.is_minimized() != Some(true) {
@@ -85,13 +89,18 @@ impl<P: Pages> Runner<P> {
             let whole = Area { l: 0, t: 0, r: w, b: h };
             let dirty = match &o.shown { Some((s, k)) if !all && *k == scale => changed(s, &out.shapes, &pics, scale, w, h), _ => Some(whole) };
             if let (Some(c), Some(a)) = (&mut o.canvas, dirty) {
+                drawn = ((a.r - a.l) * (a.b - a.t)) as f32 / (w * h) as f32;
                 o.shown = Some((out.shapes.clone(), scale));
-                let list = self.ctx.tessellate(out.shapes, scale);
+                let list = self.ctx.tessellate(if a == whole { out.shapes } else { within(out.shapes, a, scale) }, scale);
                 self.painter.paint(c.pixels(), w as usize, scale, &list, a);
                 // Right after the screen was refreshed, so a half-copied picture is never seen.
                 if o.visible { let t = Instant::now(); unsafe { DwmFlush() }; waited = t.elapsed(); }
                 c.show(o.hwnd, a);
                 self.unsaved = self.snap.is_some();
+            }
+            if let Some(f) = &self.snap {
+                self.cost.push([laid.as_secs_f32() * 1e3, begun.elapsed().as_secs_f32() * 1e3, drawn]);
+                if self.cost.len() >= 5 { let mut f = f.clone(); f.push(".cost"); if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(f) { use std::io::Write; for c in &self.cost { let _ = writeln!(f, "{:.2} {:.2} {:.3}", c[0], c[1], c[2]); } } self.cost.clear(); }
             }
             // Four times a second at most, so saving does not count as work of the window.
             if self.unsaved && let (Some(f), Some(c)) = (&self.snap, &mut o.canvas) {
@@ -109,7 +118,11 @@ impl<P: Pages> Runner<P> {
         }
         self.last = Instant::now();
         // A large window or a busy processor gets fewer pictures instead of more load.
-        self.gap = (begun.elapsed().saturating_sub(waited) * 2).clamp(Duration::from_millis(8), Duration::from_millis(33));
+        // Nor are there more of them than the screen can show. One that waited for the screen ends right at a refresh,
+        // so the next begins early enough to be ready for the one after.
+        let work = begun.elapsed().saturating_sub(waited);
+        let next = self.tick.saturating_sub(work + if waited.is_zero() { Duration::ZERO } else { Duration::from_millis(3) });
+        self.gap = next.max(work * 2).clamp(Duration::from_millis(3), Duration::from_millis(33));
         if closing && !stay { el.exit(); } else if o.info.events.contains(&ViewportEvent::Close) { self.next = Some(self.last); } // Windows never repaints a minimized window, so no redraw is asked for.
     }
 }
@@ -127,6 +140,7 @@ impl<P: Pages> ApplicationHandler<Instant> for Runner<P> {
         let state = State::new(self.ctx.clone(), ViewportId::ROOT, el, Some(window.scale_factor() as f32), window.theme(), Some(8192));
         let mut info = ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, &self.ctx, &window, true);
+        self.tick = Duration::from_secs_f32(1.0 / Some(crate::win::screen_hz(0)).filter(|h| *h >= 30.0).unwrap_or(60.0).min(240.0));
         self.open = Some(Open { hwnd: raw.hwnd.get() as HWND, window, state, info, canvas: None, shown: None, actions: vec![], visible: false });
         self.pages = self.start.take().map(|f| f(&self.ctx));
         self.frame(el);
@@ -155,7 +169,7 @@ impl<P: Pages> ApplicationHandler<Instant> for Runner<P> {
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let Some(at) = self.next else { return el.set_control_flow(ControlFlow::Wait) };
-        // At most about 120 pictures a second, also when a frame changes nothing.
+        // Never faster than the screen, also when a frame changes nothing.
         let at = at.max(self.last + self.gap);
         if at <= Instant::now() { self.frame(el); }
         el.set_control_flow(self.next.map_or(ControlFlow::Wait, |n| ControlFlow::WaitUntil(n.max(self.last + self.gap))));

@@ -6,8 +6,9 @@ use std::{f32::consts::TAU, time::Instant};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Phase { Off, Hit, On, Falling }
-pub struct Fx { phase: Phase, at: Instant, known: bool }
-impl Default for Fx { fn default() -> Self { Self { phase: Phase::Off, at: Instant::now(), known: false } } }
+pub struct Fx { phase: Phase, at: Instant, known: bool, /// The travelling light waits until somebody is there again.
+    rest: bool }
+impl Default for Fx { fn default() -> Self { Self { phase: Phase::Off, at: Instant::now(), known: false, rest: false } } }
 
 fn rnd(i: usize, salt: u32) -> f32 { let mut x = (i as u32).wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B); x ^= x >> 15; x = x.wrapping_mul(0x2C1B_3C6D); x ^= x >> 12; (x & 0xffff) as f32 / 65535.0 }
 fn out3(x: f32) -> f32 { 1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3) }
@@ -144,7 +145,12 @@ impl App {
 
         ui.allocate_rect(area, Sense::hover());
         if self.fx.moving() { ui.ctx().request_repaint(); }
-        else if self.cfg.motion && l.gaming && ui.input(|i| i.focused) { ui.ctx().request_repaint_after(std::time::Duration::from_millis(33)); }
+        else if self.cfg.motion && l.gaming && ui.input(|i| i.focused) {
+            let (now, still) = ui.input(|i| (i.time as f32, i.pointer.time_since_last_movement()));
+            // Somebody is back: the light sets off again with its next round.
+            if !self.fx.rest { ui.ctx().request_repaint_after(std::time::Duration::from_millis(33)); }
+            else if still <= 30.0 { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32((1.0 - (now * 0.32).fract()) / 0.32 + 0.02)); }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -155,11 +161,15 @@ impl App {
         let (sweep, heat) = (self.fx.sweep(motion), self.fx.heat());
         let q = r / 215.0;
         if motion && fx == Phase::Hit { c += vec2((el * 91.0).sin(), (el * 113.0).cos()) * 5.0 * (-el * 11.0).exp(); }
-        let breathe = if motion && fx == Phase::On { 0.5 + 0.5 * (now * 1.3).sin() } else { 0.5 };
+        // In the steady state one bright spot travels round the dial. Only its few ticks are drawn again, and after half a
+        // minute without the mouse it stops, always outside the dial.
+        let spot = (now * 0.32).fract() * 1.25 - 0.12;
+        if !(-0.09..1.09).contains(&spot) { self.fx.rest = ui.input(|i| i.pointer.time_since_last_movement()) > 30.0; }
+        let travels = fx == Phase::On && motion && !self.fx.rest;
         let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(r * 2.0)), Id::unique("dial"), Sense::click());
         resp.widget_info(|| WidgetInfo::selected(Role::Switch, true, l.gaming, "Gaming mode"));
         let hover = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
-        glow(p, c, r * (1.7 + heat * 0.7), t.accent.gamma_multiply(0.10 + 0.10 * hover + heat * (0.24 + 0.06 * breathe)));
+        glow(p, c, r * (1.7 + heat * 0.7), t.accent.gamma_multiply(0.10 + 0.10 * hover + heat * 0.27));
         p.circle_filled(c, r * 1.02, Color32::from_black_alpha(150));
 
         let r = r * if resp.is_pointer_button_down_on() { 0.965 } else { 1.0 + 0.02 * hover };
@@ -172,8 +182,7 @@ impl App {
             let on = x <= sweep && sweep > 0.0;
             let major = i % 10 == 0;
             let edge = (1.0 - (sweep - x).abs() * 14.0).max(0.0) * if self.fx.moving() { 1.0 } else { 0.0 };
-            // In the steady state one bright spot travels round the dial.
-            let run = if fx == Phase::On && motion { let q = (now * 0.32).fract() * 1.25 - 0.12; (1.0 - (q - x).abs() * 11.0).max(0.0) } else { 0.0 };
+            let run = if travels { (1.0 - (spot - x).abs() * 11.0).max(0.0) } else { 0.0 };
             let col = if on { t.accent.lerp_to_gamma(Color32::WHITE, (edge + run * 0.8).min(1.0)) } else { Color32::from_white_alpha((70.0 + 90.0 * hover) as u8) };
             let inner = r * if major { 0.83 } else { 0.885 } - (edge + run * 0.5) * r * 0.04;
             let (a, b) = (c + v * inner, c + v * r * 0.965);

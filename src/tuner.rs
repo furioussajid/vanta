@@ -44,7 +44,8 @@ pub struct Tuning {
 /// What the background part remembers about the game being tuned.
 #[derive(Clone)]
 pub struct Job { game: Game, exe: String, hz: f32, dlss: bool, scale: f32, gain: f32, first: Shot, last: Shot, asked: Vec<Asked>, /// The game's settings file, if Vanta knows it.
-    file: String, /// Measured once more after a slower result.
+    file: String, /// Name of the setup that is being set, for a restart that does only that.
+    setup: String, /// Measured once more after a slower result.
     again: bool,
     /// Lowered in an earlier round, so not raised again: that would go back and forth forever.
     lowered: Vec<String>,
@@ -116,7 +117,7 @@ impl Core {
         let up = old.as_ref().and_then(|j| Some(self.own_profile(j)?.raised(&j.places, &[]))).unwrap_or_default();
         let (scale, lowered, mut skip) = old.map_or((known_scale, vec![], vec![]), |j| (j.scale, j.lowered, j.skip));
         skip.retain(|s| !up.contains(s));
-        let job = Job { hz: win::screen_hz(pid), dlss: sensors::card().0.contains("RTX"), game: g, exe, scale, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), again: false, lowered, skip, places: vec![], saved: 0 };
+        let job = Job { hz: win::screen_hz(pid), dlss: sensors::card().0.contains("RTX"), game: g, exe, scale, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), setup: String::new(), again: false, lowered, skip, places: vec![], saved: 0 };
         *self.job.lock().unwrap() = Some(job.clone());
         if ai { self.plan_with_ai(job) } else { self.plan(&job, None) }
     }
@@ -233,16 +234,17 @@ impl Core {
         let open = self.running(&g).is_some();
         let mut changes = s.changes(&p);
         if s.fps > 0.0 { changes.extend(p.unlimit(s.fps)); }
-        if changes.is_empty() { self.notify(format!("{name} is already set")); return Ok(()); }
+        if changes.is_empty() { known::uses(id, name); self.notify(format!("{name} is already set")); return Ok(()); }
         let shot = s.shot.unwrap_or_default();
-        let j = Job { hz: 0.0, dlss: false, game: g.clone(), exe, scale: 1.0, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), again: false, lowered: vec![], skip: vec![], places: p.places(), saved: 0 };
+        let j = Job { hz: 0.0, dlss: false, game: g.clone(), exe, scale: 1.0, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), setup: String::new(), again: false, lowered: vec![], skip: vec![], places: p.places(), saved: 0 };
         if !open {
             self.write_changes(&j, changes, false, 0.0)?;
+            known::uses(id, name);
             self.tuning_set(|t| t.rev += 1);
             self.notify(format!("{name} is set. {} uses it at the next start.", g.name));
             return Ok(());
         }
-        *self.job.lock().unwrap() = Some(j);
+        *self.job.lock().unwrap() = Some(Job { setup: name.clone(), ..j });
         self.tuning_set(|t| *t = Tuning { stage: Stage::Plan, auto: true, game_id: g.id.clone(), game: g.name.clone(), changes, rev: t.rev, ..Default::default() });
         self.tune_restart(Restart::Setup)
     }
@@ -271,8 +273,8 @@ impl Core {
                 self.settled(j, p, &mut at);
                 gain = tune::effect(&p.ladders, &at, j.scale);
             }
-            // This is what "Match my screen" on the game's page stands for from now on.
-            if !by_ai { known::tested(&j.game.id, p, j.last, self.goal(), &at, j.last.fps * gain, j.hz); }
+            // This is what the setup in use, or "Match my screen", stands for from now on.
+            self.keep_test(j, p, by_ai, known::Test { shot: j.last, at: &at, fps: j.last.fps * gain, hz: j.hz, goal: self.goal(), sure: false });
             changes = p.changes(&at, &reasons);
             file = p.doc.path.to_string_lossy().into();
             asked = p.ladders.iter().zip(&at).filter(|(l, a)| l.at != **a).map(|(l, &a)| Asked { id: l.id.clone(), kind: l.kind, to: a, down: a < l.at, written: changes.iter().any(|c| c.name == l.name && !c.edits.is_empty()) }).collect();
@@ -305,6 +307,11 @@ impl Core {
         });
     }
 
+    /// Files a result under the setup that was measured. A list from an AI never replaces a ready-made setup.
+    fn keep_test(&self, j: &Job, p: &Profile, by_ai: bool, t: known::Test) {
+        let id = &j.game.id;
+        if known::on_ai(id, p) { if let Err(e) = known::tested_ai(id, p, &t) { self.notify(e); } } else if !by_ai { known::tested(id, p, &t); }
+    }
     fn goal(&self) -> Goal { match self.config().tune_aim { Aim::Balanced => Goal::Screen, Aim::Speed => Goal::Speed, Aim::Looks => Goal::Looks } }
     /// The places Vanta's own rules choose for the next round.
     fn pick(&self, j: &Job, p: &Profile, s: &Shot, target: f32) -> Vec<usize> {
@@ -398,9 +405,10 @@ impl Core {
         thread::sleep(Duration::from_secs(3));
         if self.stage() != Stage::Closing { return Ok(()); }
         let (mut count, mut other) = (0, false);
-        let done = (|| {
-            match how { Restart::Plain => return Ok(()), Restart::Back => return tune::undo(&j.game.id).map(|_| ()), _ => {} }
+        let done = (|| -> Result<(), String> {
+            match how { Restart::Plain => return Ok(()), Restart::Back => { tune::undo(&j.game.id)?; known::uses(&j.game.id, ""); return Ok(()); } _ => {} }
             (count, other) = self.write_changes(&j, changes, ai, target)?;
+            if how == Restart::Setup { known::uses(&j.game.id, &j.setup); }
             Ok(())
         })();
         if let Err(e) = done { self.tuning_failed(e); return Ok(()); }
@@ -547,7 +555,7 @@ impl Core {
             if let Err(e) = tune::keep(&j.game.id, (!r.changes.is_empty()).then_some(r)) { self.notify(e); }
             self.tuning_set(|t| t.rev += 1);
         }
-        if j.last.fps < target * 0.97 && real < -0.04 { if !ai { known::slower(&j.game.id); } return self.slower(&j, shot); }
+        if j.last.fps < target * 0.97 && real < -0.04 { known::slower(&j.game.id, ai); return self.slower(&j, shot); }
         // Only a list that was really set says something about the estimate.
         let set = auto || !real_ones_all.is_empty() && seen.len() == real_ones_all.len();
         if planned.abs() > 0.05 && set {
@@ -583,7 +591,7 @@ impl Core {
             }
         }
         // Measured with these settings, so they are the setup for this goal.
-        if !ai && let Some(p) = self.own_profile(&j) { let at: Vec<usize> = p.ladders.iter().map(|l| l.at).collect(); known::tested(&j.game.id, &p, shot, self.goal(), &at, shot.fps, j.hz); }
+        if let Some(p) = self.own_profile(&j) { let at: Vec<usize> = p.ladders.iter().map(|l| l.at).collect(); self.keep_test(&j, &p, ai, known::Test { shot, at: &at, fps: shot.fps, hz: j.hz, goal: self.goal(), sure: true }); }
         notes.push(ending(&shot, target, self.own_profile(&j).is_some_and(|p| p.title == "Crimson Desert")));
         self.tuning_set(|t| { t.stage = Stage::Done; t.note = notes.join(" "); });
     }
@@ -606,6 +614,7 @@ impl Core {
             if win::processes().iter().any(|p| win::process_path(p.pid).is_some_and(|x| library::find(&one, &x).is_some())) { return Err("Close the game first. It would write its settings over the old ones.".into()); }
         }
         let n = tune::undo(id)?;
+        known::uses(id, "");
         self.tuning_set(|t| { let rev = t.rev + 1; if t.game_id == id { *t = Tuning::default(); } t.rev = rev; });
         self.notify(if n == 0 { "The game already had its old settings".to_string() } else { "Your old settings are back".into() });
         Ok(())
@@ -792,7 +801,7 @@ pub fn rehearse(core: &Arc<Core>, shot: Shot, id: &str, exe: &str, ai: bool) -> 
     if core.stage() == Stage::Again { core.compare(shot); return Ok(()); }
     let g = core.games.read().unwrap().iter().find(|g| g.id == id).cloned().ok_or("Game not found.")?;
     core.tuning_set(|t| *t = Tuning { stage: Stage::Think, game_id: g.id.clone(), game: g.name.clone(), ai, before: Some(shot), rev: t.rev, ..Default::default() });
-    let j = Job { exe: exe.into(), hz: 74.0, dlss: true, scale: known::scale(&g.id).unwrap_or(1.0), game: g, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), again: false, lowered: vec![], skip: vec![], places: vec![], saved: 0 };
+    let j = Job { exe: exe.into(), hz: 74.0, dlss: true, scale: known::scale(&g.id).unwrap_or(1.0), game: g, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), setup: String::new(), again: false, lowered: vec![], skip: vec![], places: vec![], saved: 0 };
     *core.job.lock().unwrap() = Some(j.clone());
     if ai { core.plan_with_ai(j) } else { core.plan(&j, None) }
     Ok(())

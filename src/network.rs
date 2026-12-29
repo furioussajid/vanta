@@ -45,10 +45,49 @@ pub fn router() -> (Option<Ipv4Addr>, bool) {
     }
 }
 
-fn wifi() -> (Option<String>, Option<u32>) {
+/// Name and signal of the connected Wi-Fi, straight from Windows. Starting a program for it could disturb a running game.
+fn wifi() -> (Option<String>, Option<u32>) { ask_wifi().unwrap_or_default() }
+fn ask_wifi() -> Option<(Option<String>, Option<u32>)> {
+    use std::ffi::c_void;
+    use windows_sys::{Win32::NetworkManagement::WiFi::*, core::GUID};
+    type Open = unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut *mut c_void) -> u32;
+    type List = unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut WLAN_INTERFACE_INFO_LIST) -> u32;
+    type Query = unsafe extern "system" fn(*mut c_void, *const GUID, i32, *const c_void, *mut u32, *mut *mut c_void, *mut i32) -> u32;
+    type Free = unsafe extern "system" fn(*const c_void);
+    type Close = unsafe extern "system" fn(*mut c_void, *const c_void) -> u32;
+    static LIB: std::sync::OnceLock<Option<libloading::Library>> = std::sync::OnceLock::new();
+    // Some editions of Windows come without it.
+    let lib = LIB.get_or_init(|| unsafe { libloading::Library::new("wlanapi.dll") }.ok()).as_ref()?;
+    unsafe {
+        let (open, list, query, free, close) = (lib.get::<Open>(b"WlanOpenHandle").ok()?, lib.get::<List>(b"WlanEnumInterfaces").ok()?, lib.get::<Query>(b"WlanQueryInterface").ok()?, lib.get::<Free>(b"WlanFreeMemory").ok()?, lib.get::<Close>(b"WlanCloseHandle").ok()?);
+        let (mut version, mut h, mut all) = (0, null_mut(), null_mut());
+        if open(2, null(), &mut version, &mut h) != 0 { return None; }
+        let mut out = None;
+        if list(h, null(), &mut all) == 0 {
+            let n = (*all).dwNumberOfItems as usize;
+            let first = &raw const (*all).InterfaceInfo as *const WLAN_INTERFACE_INFO;
+            for i in 0..n {
+                let (mut size, mut data) = (0, null_mut());
+                if query(h, &raw const (*first.add(i)).InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) != 0 { continue; }
+                if size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                    let a = &(*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes;
+                    let name = String::from_utf8_lossy(&a.dot11Ssid.ucSSID[..(a.dot11Ssid.uSSIDLength as usize).min(32)]).into_owned();
+                    out = Some((Some(name).filter(|n| !n.is_empty()), Some(a.wlanSignalQuality)));
+                }
+                free(data);
+            }
+            free(all as *const c_void);
+        }
+        close(h, null());
+        out
+    }
+}
+#[cfg(test)]
+fn wifi_by_netsh() -> (Option<String>, Option<u32>) {
     let Ok(o) = win::quiet("netsh").args(["wlan", "show", "interfaces"]).output() else { return (None, None) };
     parse_wifi(&String::from_utf8_lossy(&o.stdout))
 }
+#[cfg(test)]
 fn parse_wifi(t: &str) -> (Option<String>, Option<u32>) {
     let val = |l: &str| l.split_once(':').map(|(_, v)| v.trim().to_string());
     let ssid = t.lines().find(|l| l.trim_start().starts_with("SSID")).and_then(val).filter(|s| !s.is_empty());
@@ -113,6 +152,17 @@ pub fn reconnect_wifi() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Compares with netsh: cargo test real_wifi -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_wifi_agrees() {
+        let t = std::time::Instant::now();
+        let (a, took) = (wifi(), t.elapsed());
+        let t = std::time::Instant::now();
+        let b = wifi_by_netsh();
+        println!("same name {}, signal {:?} and {:?}, {took:?} instead of {:?}", a.0 == b.0 && a.0.is_some(), a.1, b.1, t.elapsed());
+        assert!(a.0 == b.0 && a.1.unwrap_or(0).abs_diff(b.1.unwrap_or(0)) < 15);
+    }
     #[test]
     fn blames_the_right_place() {
         assert!(verdict(Some(30.0), 2.0, 0.0, Some(2.0), 1.0, 0.0, Some(90), false).contains("good"));
