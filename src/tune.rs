@@ -668,7 +668,6 @@ pub fn refill(l: &[Ladder], s: &Shot, base: &[usize], mut at: Vec<usize>, scale:
 pub fn ready(l: &[Ladder], known: Option<(&Shot, &[usize])>, fps: f32, goal: Option<Goal>, scale: f32, most: Option<&[usize]>) -> Vec<usize> {
     let start: Vec<usize> = known.map_or_else(|| l.iter().map(|x| x.at).collect(), |k| k.1.to_vec());
     let mut at: Vec<usize> = most.map_or_else(|| highest(l, known.map(|k| k.0), &start), <[usize]>::to_vec);
-    let top = at.clone();
     let Some((s, base)) = known else {
         // Never measured: steps by feel, until a session tells more.
         for (x, a) in l.iter().zip(&mut at).filter(|(x, _)| x.sure && x.kind != Kind::Textures && x.kind != Kind::Model) {
@@ -682,37 +681,66 @@ pub fn ready(l: &[Ladder], known: Option<(&Shot, &[usize])>, fps: f32, goal: Opt
         let dips = if s.low1 > 0.0 && s.gpu.is_some_and(|g| g >= 90.0) && !s.hitches() { (LOWS * s.fps / s.low1).clamp(1.0, 1.12) } else { 1.0 };
         fps * dips.max(if s.hard > 0.0 { reserve(s) } else { 1.05 })
     };
-    // Where even the lowest would not reach the goal, steps that cost much picture for little speed are not taken.
-    let lowest: Vec<usize> = l.iter().zip(&at).map(|(x, &a)| if x.kind == Kind::Textures { a } else { x.floor.min(a) }).collect();
-    let steep = if goal != Some(Goal::Speed) && expected(l, s, base, &lowest, scale) < want { STEEP } else { f32::MAX };
-    for deep in [false, true] {
-        if deep && goal != Some(Goal::Speed) { break; }
-        loop {
-            let now = expected(l, s, base, &at, scale);
-            if now >= want { return refill(l, s, base, at, scale, want, &top); }
-            let next = (0..l.len()).filter(|&i| at[i] > if deep && l[i].kind != Kind::Upscale { 0 } else { l[i].floor.min(at[i]) } && l[i].kind != Kind::Textures).filter_map(|i| {
-                let mut a = at.clone();
+    // The full resolution comes first. Upscaling is used only as far as good-looking settings alone do not reach the goal,
+    // and its lowest level only when nothing else does.
+    let up = if goal == Some(Goal::Speed) { None } else { l.iter().position(|x| x.kind == Kind::Upscale) };
+    let least = up.map_or(0, |u| l[u].floor.min(at[u]));
+    let sure = learned(l);
+    for r in (least..=up.map_or(0, |u| at[u])).rev() {
+        let mut top = at.clone();
+        if let Some(u) = up { top[u] = r; }
+        // Flat light spoils a picture more than a little upscaling does.
+        let low = |x: &Ladder| x.floor + (up.is_some() && r > 1 && x.kind == Kind::Light) as usize;
+        let mut a = top.clone();
+        // The lowest resolution looks so much worse that a hair less speed is the better deal.
+        let want = if up.is_some() && least == 0 && r == 1 { want * 0.96 } else { want };
+        // Where even the lowest would not reach the goal, steps that cost much picture for little speed are not taken.
+        let lowest: Vec<usize> = l.iter().zip(&a).map(|(x, &a)| if x.kind == Kind::Textures || up.is_some() && x.kind == Kind::Upscale { a } else { low(x).min(a) }).collect();
+        let out = goal != Some(Goal::Speed) && expected(l, s, base, &lowest, scale) < want;
+        if out && r > least { continue; }
+        for deep in [false, true] {
+            if deep && goal != Some(Goal::Speed) { break; }
+            loop {
+                let now = expected(l, s, base, &a, scale);
+                if now >= want { return refill(l, s, base, a, scale, want, &top); }
+                let next = (0..l.len()).filter(|&i| Some(i) != up && l[i].kind != Kind::Textures && a[i] > if deep && l[i].kind != Kind::Upscale { 0 } else { low(&l[i]).min(a[i]) }).filter_map(|i| {
+                    let mut b = a.clone();
+                    b[i] -= 1;
+                    let gain = expected(l, s, base, &b, scale) / now - 1.0;
+                    // Beside measured costs, a small guess is no reason to lower anything.
+                    (gain > if sure && !l[i].measured() { 0.04 } else { 0.008 }).then(|| (i, l[i].kind.cost().2 * (1.0 + 0.7 * (l[i].steps.len() - 1 - a[i]) as f32) / gain))
+                }).filter(|x| !out || x.1 < STEEP)
+                    // Beside measured costs a guess counts half.
+                    .map(|(i, h)| (i, if sure && !l[i].measured() { h * 2.0 } else { h })).min_by(|a, b| a.1.total_cmp(&b.1));
+                let Some((i, _)) = next else { break };
                 a[i] -= 1;
-                let gain = expected(l, s, base, &a, scale) / now - 1.0;
-                (gain > 0.008).then(|| (i, l[i].kind.cost().2 * (1.0 + 0.7 * (l[i].steps.len() - 1 - at[i]) as f32) / gain))
-            }).filter(|x| x.1 < steep).min_by(|a, b| a.1.total_cmp(&b.1));
-            let Some((i, _)) = next else { break };
-            at[i] -= 1;
+            }
         }
+        if r == least { return a; }
     }
     at
 }
 
 /// The picture lost for each share of speed won, above which a step is not worth it.
 const STEEP: f32 = 130.0;
-/// The best picture that holds the goal, once enough costs are known from this PC. What is free stays at its highest.
+/// The best picture that holds the goal. What is free stays at its highest. None where the card does not decide.
 pub fn solve(l: &[Ladder], s: &Shot, target: f32, goal: Goal, scale: f32) -> Option<Vec<usize>> {
-    if l.iter().filter(|x| x.measured()).count() < 3 || goal == Goal::Speed || s.gpu.is_none() || matches!(need(s, target), Need::Processor(_)) { return None; }
+    if goal == Goal::Speed || s.gpu.is_none() || !matches!(need(s, target), Need::Card(_)) { return None; }
     let base: Vec<usize> = l.iter().map(|x| x.at).collect();
-    // What was never measured goes up one step at most.
-    let top: Vec<usize> = l.iter().zip(highest(l, Some(s), &base)).map(|(x, t)| if x.measured() || x.kind == Kind::Textures { t } else { t.min(x.at + 1) }).collect();
-    Some(ready(l, Some((s, &base)), target, Some(goal), scale, Some(&top)))
+    // What was never measured goes up two steps at most, apart from the resolution, which matters most.
+    let top: Vec<usize> = l.iter().zip(highest(l, Some(s), &base)).map(|(x, t)| if x.measured() || matches!(x.kind, Kind::Textures | Kind::Upscale) { t } else { t.min(x.at + 2) }).collect();
+    let at = ready(l, Some((s, &base)), target, Some(goal), scale, Some(&top));
+    // Without measured costs, a setup that already fits is not stirred up for a guess.
+    let same = l.iter().zip(&at).all(|(x, &a)| x.kind != Kind::Upscale || x.at == a);
+    if !learned(l) && same && matches!(need(s, target), Need::Card(n) if (0.9..=1.03).contains(&n)) { return Some(base); }
+    Some(at)
 }
+/// Enough costs are known from this PC to rely on them.
+pub fn learned(l: &[Ladder]) -> bool { l.iter().filter(|x| x.measured()).count() >= 3 }
+/// The resolution is at its very lowest.
+pub fn blurred(l: &[Ladder]) -> bool { l.iter().any(|x| x.kind == Kind::Upscale && x.at == 0) }
+/// The picture is drawn smaller than the screen and enlarged.
+pub fn upscaled(l: &[Ladder]) -> bool { l.iter().any(|x| x.kind == Kind::Upscale && x.at + 1 < x.steps.len()) }
 
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Edit { pub group: String, pub key: String, pub old: String, pub new: String }
@@ -987,9 +1015,10 @@ pub fn guide(s: &Shot, target: f32, dlss: bool) -> Vec<Tip> {
     let up = if dlss { "DLSS" } else { "FSR or XeSS" };
     match need(s, target) {
         Need::Card(n) if n > 1.03 => {
-            let mut t = vec![tip("Ray tracing", "Off", "Very heavy for its effect"), tip(up, if n > 1.45 { "Balanced or faster" } else { "Quality or faster" }, "Large gain, small loss of sharpness"), tip("Shadows", if n > 1.3 { "Medium or lower" } else { "High or lower" }, "Heavy, hard to notice while playing"),
+            let mut t = vec![tip("Ray tracing", "Off", "Very heavy for its effect"), tip("Shadows", if n > 1.3 { "Medium or lower" } else { "High or lower" }, "Heavy, hard to notice while playing"),
                 tip("Volumetric fog or clouds", "Medium or lower", "Heavy, hard to tell apart"), tip("Reflections", "Medium or lower", "Heavy, seen only in some places")];
             if n > 1.2 { t.push(tip("Global illumination", "Medium or lower", "Heavy in newer games")); t.push(tip("Ambient occlusion", "Medium or lower", "Some gain")); }
+            t.push(tip(up, if n > 1.45 { "Balanced or faster" } else { "Quality or faster" }, "Only if the goal is still missed after the others"));
             if n > 1.9 { t.push(tip("Overall preset", "Low", "The gap is large")); }
             t
         }
@@ -1126,7 +1155,7 @@ mod tests {
         let mut p = crimson(doc("m.xml", PRESET.as_bytes()), true);
         let set = |p: &mut Profile, n: &str, c: &[(&str, f32)]| p.ladders.iter_mut().find(|l| l.name == n).unwrap().learn(&c.iter().map(|x| (x.0.to_string(), x.1)).collect::<Vec<_>>());
         let s = Shot { hard: 64.0, ..shot(70.0, Some(98.0)) };
-        assert!(solve(&p.ladders, &s, 74.0, Goal::Screen, 1.0).is_none());
+        assert!(!learned(&p.ladders) && solve(&p.ladders, &s, 74.0, Goal::Speed, 1.0).is_none());
         // Here the fog is dear and the shadows are free, unlike in the table.
         set(&mut p, "Shadows", &[("Ultra", 0.0), ("High", 0.0)]);
         set(&mut p, "Volumetric fog", &[("Ultra", 0.12), ("High", 0.10)]);
@@ -1134,6 +1163,10 @@ mod tests {
         let at = solve(&p.ladders, &s, 74.0, Goal::Screen, 1.0).unwrap();
         let to = |n: &str| { let i = p.ladders.iter().position(|l| l.name == n).unwrap(); p.ladders[i].steps[at[i]].label.clone() };
         assert!(to("Volumetric fog") != "Ultra" && ["Ultra", "Cinematic"].contains(&to("Shadows").as_str()) && to("Upscaling") == "Quality", "{at:?}");
+        // The full resolution is taken as soon as the other settings can carry it, and the lowest one only in need.
+        let res = |fps: f32| { let p = unreal_doc("3"); let s = Shot { hard: fps * 0.95, ..shot(fps, Some(98.0)) }; let at = solve(&p.ladders, &s, 74.0, Goal::Screen, 1.0).unwrap(); let i = p.ladders.iter().position(|l| l.kind == Kind::Upscale).unwrap(); (at[i], at.iter().zip(&p.ladders).all(|(a, l)| *a >= l.floor)) };
+        assert_eq!([res(100.0), res(58.0)], [(4, true); 2]);
+        assert!(res(42.0).0 < 4 && res(42.0).0 > 0 && res(15.0).0 == 0, "{:?} {:?}", res(42.0), res(15.0));
         // Two steps measured at once are spread over both.
         let l = p.ladders.iter().find(|l| l.name == "Water").unwrap();
         let c = l.split(2, 4, 0.19);

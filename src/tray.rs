@@ -64,23 +64,23 @@ unsafe fn menu(h: HWND, core: &Arc<Core>) {
 
 /// Registers the hotkeys if they changed since `last`. A default key that another program
 /// holds moves to a free one. A key the user chose stays, and Settings shows the clash.
-fn hotkeys(core: &Core, last: &mut Option<[String; 5]>) {
+fn hotkeys(core: &Core, last: &mut Option<[String; 6]>) {
     let mut c = core.config();
-    let keys = |c: &Config| [c.key_overlay.clone(), c.key_replay.clone(), c.key_help.clone(), c.key_bench.clone(), c.key_tune.clone()];
+    let keys = |c: &Config| [c.key_overlay.clone(), c.key_replay.clone(), c.key_help.clone(), c.key_bench.clone(), c.key_tune.clone(), c.key_learn.clone()];
     let mut now = keys(&c);
     if last.as_ref() == Some(&now) { return; }
     let set = |i: usize, k: &str| win::parse_hotkey(k).is_none_or(|(m, v)| unsafe { RegisterHotKey(null_mut(), i as i32 + 1, m, v) != 0 });
-    for i in 0..5 { unsafe { UnregisterHotKey(null_mut(), i + 1) }; }
+    for i in 0..6 { unsafe { UnregisterHotKey(null_mut(), i + 1) }; }
     let mut taken = vec![];
     let mut moved = false;
     for (i, d) in keys(&Config::default()).iter().enumerate() {
         if set(i, &now[i]) { continue; }
-        let free = (now[i] == *d).then(|| ["Ctrl+Alt", "Ctrl+Shift", "Alt+Shift"].iter().map(|m| d.replace("Alt", m)).find(|k| !now.contains(k) && set(i, k))).flatten();
+        let free = (now[i] == *d).then(|| ["Ctrl+Alt", "Ctrl+Shift", "Alt+Shift"].iter().map(|m| format!("{m}+{}", d.rsplit('+').next().unwrap_or_default())).find(|k| !now.contains(k) && set(i, k))).flatten();
         match free { Some(k) => { now[i] = k; moved = true; } None => taken.push(now[i].clone()) }
     }
     core.live.write().unwrap().taken = taken;
     *last = Some(now.clone());
-    if moved { [c.key_overlay, c.key_replay, c.key_help, c.key_bench, c.key_tune] = now; core.set_config(c); }
+    if moved { [c.key_overlay, c.key_replay, c.key_help, c.key_bench, c.key_tune, c.key_learn] = now; core.set_config(c); }
 }
 
 /// The data folder is part of the name so that a test copy can run beside the real one.
@@ -143,10 +143,12 @@ pub fn run(background: bool) {
                     // The keys on the card belong to Vanta only while the card is there.
                     let mut card = core.card(&own);
                     let now: Vec<_> = card.iter().flat_map(|c| c.more.iter().map(|k| k.0)).collect();
+                    let set = core.config();
                     if now != wanted {
-                        let id = |k: &str| match k { crate::tuner::HIDE => 6, crate::tuner::BACK => 8, crate::tuner::LEARN => 9, _ => 7 };
-                        for k in own.drain(..) { UnregisterHotKey(null_mut(), id(k)); }
-                        own = now.iter().copied().filter(|k| win::parse_hotkey(k).is_some_and(|(m, v)| RegisterHotKey(null_mut(), id(k), m, v) != 0)).collect();
+                        use crate::tuner::{BACK, HIDE, LEARN, key_of};
+                        let id = |k: &str| match k { HIDE => 16, BACK => 18, _ => 17 };
+                        for k in own.drain(..).filter(|k| *k != LEARN) { UnregisterHotKey(null_mut(), id(k)); }
+                        own = now.iter().copied().filter(|k| win::parse_hotkey(key_of(&set, k)).is_some_and(|(m, v)| if *k == LEARN { !core.live.read().unwrap().taken.contains(&set.key_learn) } else { RegisterHotKey(null_mut(), id(k), m, v) != 0 })).collect();
                         wanted = now;
                         card = core.card(&own);
                     }
@@ -154,8 +156,13 @@ pub fn run(background: bool) {
                     let (c, l) = (core.cfg.read().unwrap().clone(), core.live.read().unwrap().clone());
                     o.update(&c, &l, v, note, card);
                 },
-                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, 4 => Cmd::Bench, 6 => Cmd::TuneHide, 7 => Cmd::TuneSwap, 8 => Cmd::TuneOld, 9 => Cmd::TuneLearn, _ => Cmd::TuneKey }),
-                MSG_CONFIG if m.hwnd.is_null() => { hotkeys(&core, &mut keys); sync_phone(&core, &mut phone); }
+                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, 4 => Cmd::Bench, 6 => Cmd::TuneLearn, 16 => Cmd::TuneHide, 17 => Cmd::TuneSwap, 18 => Cmd::TuneOld, _ => Cmd::TuneKey }),
+                MSG_CONFIG if m.hwnd.is_null() => {
+                    // The keys on the card may have changed as well.
+                    for i in 16..19 { UnregisterHotKey(null_mut(), i); }
+                    own.clear();
+                    wanted.clear();
+                    hotkeys(&core, &mut keys); sync_phone(&core, &mut phone); }
                 MSG_QUIT if m.hwnd.is_null() => break,
                 x => { if x == restarted { Shell_NotifyIconW(NIM_ADD, &n); } TranslateMessage(&m); DispatchMessageW(&m); }
             }

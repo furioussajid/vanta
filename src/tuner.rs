@@ -1,5 +1,5 @@
 //! Tuning a game from start to end: measure, plan, close and change, start again, measure again.
-use crate::{assistant, config::{Aim, AntiCheat}, core::{Core, encode, spawn_self}, history, known, library::{self, Game, same_game}, sensors, state::Live, tune::{self, RECONSTRUCTION, Change, Edit, Goal, Kind, Ladder, Need, Profile, Record, Shot, Tip}, win};
+use crate::{assistant, config::{Aim, AntiCheat, Config}, core::{Core, encode, spawn_self}, history, known, library::{self, Game, same_game}, sensors, state::Live, tune::{self, RECONSTRUCTION, Change, Edit, Goal, Kind, Ladder, Need, Profile, Record, Shot, Tip}, win};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, sync::{Arc, atomic::Ordering::Relaxed}, thread, time::{Duration, Instant}};
@@ -77,6 +77,7 @@ pub fn pace() -> f32 {
 }
 pub fn secs() -> f32 { SECS * pace() }
 /// The form an AI has to answer in.
+const RESOLUTION: &str = "Use the game's full resolution if good-looking settings alone can reach the goal. If they cannot, use upscaling such as DLSS at Quality, then Balanced. Use Performance only if nothing else reaches the goal. Never make the game look bad for a few FPS. ";
 const FORM: &str = "Answer only with JSON, no other text: {\"settings\":[{\"id\":\"\",\"value\":\"\",\"why\":\"\"}],\"menu\":[{\"name\":\"\",\"value\":\"\",\"why\":\"\"}]}. In settings use only the ids and allowed values given above, or leave it empty if none were given. Put up to 8 other settings of the game's own menu that change the speed or the picture in menu, but none that are already listed above, and not the resolution, window mode or frame rate limit. Each why has at most 10 words.";
 
 impl Core {
@@ -190,7 +191,7 @@ impl Core {
         self.notify(format!("The AI preset is ready for {}", g.name));
         Ok(())
     }
-    fn ai_setup(&self, g: &Game, cfg: &crate::config::Config, goal: Option<Goal>, fps: f32, wish: &str) -> Result<known::Setup, String> {
+    fn ai_setup(&self, g: &Game, cfg: &Config, goal: Option<Goal>, fps: f32, wish: &str) -> Result<known::Setup, String> {
         let p = self.setup_file(g).ok().map(|x| x.1);
         let base = p.as_ref().and_then(|p| known::base(g, p));
         let scale = known::scale(&g.id).unwrap_or(1.0);
@@ -207,6 +208,7 @@ impl Core {
         }
         let wish = short(wish, 200);
         if !wish.is_empty() { q += &format!("The player also asks: \"{wish}\". "); }
+        q += RESOLUTION;
         q += FORM;
         noted_by_players(&mut q, &guides);
         let (text, web) = assistant::research(cfg, &q, 60)?;
@@ -293,7 +295,7 @@ impl Core {
             asked = p.ladders.iter().zip(&at).filter(|(l, a)| l.at != **a).map(|(l, &a)| Asked { id: l.id.clone(), kind: l.kind, to: a, down: a < l.at, written: changes.iter().any(|c| c.name == l.name && !c.edits.is_empty()) }).collect();
             changes.extend(p.unlimit(target));
             if p.menu_upscaler && let Need::Card(n) = tune::need(&j.last, target) && n * (1.0 / gain) > 1.05 {
-                tips.push(Tip { name: if j.dlss { "DLSS".into() } else { "FSR or XeSS".into() }, value: "One step faster than now".into(), why: "Still short of the goal. Set this in the game's menu".into() });
+                tips.push(Tip { name: if j.dlss { "DLSS".into() } else { "FSR or XeSS".into() }, value: "Quality, or Balanced if that is not enough".into(), why: "Still short of the goal. Set this in the game's menu".into() });
             }
         } else if ai.is_none() { tips = tune::guide(&j.last, target, j.dlss); }
         if let Some(a) = ai { let known = p.as_ref().map_or(&[][..], |p| &p.ladders); tips.extend(a.menu.into_iter().filter(|m| !repeats(&m.name, known))); sources = a.sources; }
@@ -343,7 +345,7 @@ impl Core {
     fn goal(&self) -> Goal { match self.config().tune_aim { Aim::Balanced => Goal::Screen, Aim::Speed => Goal::Speed, Aim::Looks => Goal::Looks } }
     /// The places Vanta's own rules choose for the next round.
     fn pick(&self, j: &Job, p: &Profile, s: &Shot, target: f32) -> Vec<usize> {
-        // With costs from this PC the best mix is worked out. Without them each round only goes a careful step.
+        // The best mix is worked out from measured costs, or from usual ones that each round corrects.
         let mut at = tune::solve(&p.ladders, s, target, self.goal(), j.scale).unwrap_or_else(|| tune::choose(&p.ladders, s, target, j.scale).0);
         self.settled(j, p, &mut at);
         // Looked up in the menu once, as nothing else costs as much.
@@ -352,7 +354,9 @@ impl Core {
     }
     /// Takes back choices that earlier rounds have ruled out.
     fn settled(&self, j: &Job, p: &Profile, at: &mut [usize]) {
-        for (l, a) in p.ladders.iter().zip(at.iter_mut()) { if j.skip.contains(&l.id) || *a > l.at && j.lowered.contains(&l.id) && !l.measured() { *a = l.at; } }
+        // With a lower resolution there is room again for what was taken away to keep the higher one.
+        let room = p.ladders.iter().zip(at.iter()).any(|(l, &a)| l.kind == Kind::Upscale && a < l.at);
+        for (l, a) in p.ladders.iter().zip(at.iter_mut()) { if j.skip.contains(&l.id) || !room && *a > l.at && j.lowered.contains(&l.id) && !l.measured() { *a = l.at; } }
     }
 
     fn plan_with_ai(&self, j: Job) {
@@ -386,6 +390,7 @@ impl Core {
             None => q += "List the settings to choose in the game's own menu. ",
         }
         if held != "there is speed to spare" { q += "The game is too slow now, so never choose a value above the current one, and in menu list only changes that make it faster. The current menu values are unknown, so write those as 'Medium or lower'. "; }
+        q += RESOLUTION;
         q += FORM;
         noted_by_players(&mut q, guides);
         q
@@ -586,7 +591,9 @@ impl Core {
         }
         // Two ways through a game are never quite the same, so more has to be missing there.
         let moving = shot.hard > 0.0 && !(shot.still && j.last.still);
-        if j.last.pace() < target * 0.97 && real < if moving { -0.08 } else { -0.04 } { known::slower(&j.game.id, ai); return self.slower(&j, shot); }
+        // A try at a higher resolution may come out slower than hoped. The next round takes that back.
+        let bolder = j.asked.iter().any(|a| a.kind == Kind::Upscale && !a.down);
+        if !bolder && j.last.pace() < target * 0.97 && real < if moving { -0.08 } else { -0.04 } { known::slower(&j.game.id, ai); return self.slower(&j, shot); }
         // Only a list that was really set says something about the estimate.
         let set = auto || !real_ones_all.is_empty() && seen.len() == real_ones_all.len();
         // Measured costs need no correction: what is off then is the way through the game.
@@ -613,8 +620,8 @@ impl Core {
         let dips = !shot.hitches() && shot.low1 < target * tune::LOWS * 0.95 && shot.gpu.is_some_and(|g| g >= 90.0);
         let short = shot.pace() < target * 0.97 || dips;
         // With known costs all the speed above the goal goes into the picture, but not back and forth forever.
-        let sure = self.own_profile(&j).is_some_and(|p| tune::solve(&p.ladders, &shot, target, self.goal(), j.scale).is_some());
-        let spare = matches!(tune::need(&shot, target), Need::Card(n) if n < if sure && round < 4 { 0.96 } else { 0.75 });
+        let sure = self.goal() != Goal::Speed && self.own_profile(&j).is_some_and(|p| tune::learned(&p.ladders) || tune::upscaled(&p.ladders));
+        let spare = matches!(tune::need(&shot, target), Need::Card(n) if n < if sure && round < 4 { if self.own_profile(&j).is_some_and(|p| tune::blurred(&p.ladders)) { 1.0 } else { 0.96 } } else { 0.75 });
         // Suggesting the same list again would lead nowhere.
         if by_hand && seen.is_empty() && short {
             return self.tuning_set(|t| { t.stage = Stage::Done; t.note = format!("{:.0} FPS. None of the changes are in the game's settings file yet. Apply them in the game's menu, then tune again. Some games save only when you quit.", shot.fps); });
@@ -681,13 +688,14 @@ fn ending(s: &Shot, target: f32, p: Option<&Profile>) -> String {
     }
     let mut t = format!("Best balance for this PC: {:.0} FPS on average{hard}, 1% low {:.0}. Going lower would cost the good looks and gain little.", s.fps, s.low1);
     // The usual costs of settings say little about a single game and card.
-    if p.is_some_and(|p| p.ladders.iter().filter(|l| l.measured()).count() < 3) { t += " Learn costs measures what each setting really costs here, and often finds more speed."; }
+    if p.is_some_and(|p| !tune::learned(&p.ladders)) { t += " Learn costs measures what each setting really costs here, and often finds more speed."; }
     else if p.is_some_and(|p| p.title == "Crimson Desert") { t += " For more, try Upscale Mode AMD FSR with its frame generation in the Video settings."; }
     t
 }
 
 /// What the card over the game says about tuning.
-pub fn card(t: &Tuning, key: &str, own: &[&str]) -> Option<Card> {
+pub fn card(t: &Tuning, cfg: &Config, own: &[&str]) -> Option<Card> {
+    let key = cfg.key_tune.as_str();
     let press = |s: &str| if key.is_empty() { vec![] } else { vec![(key.to_string(), s.to_string())] };
     let mut c = Card::default();
     match t.stage {
@@ -732,7 +740,7 @@ pub fn card(t: &Tuning, key: &str, own: &[&str]) -> Option<Card> {
     }
     if matches!(t.stage, Stage::Plan | Stage::Again | Stage::Done | Stage::Failed | Stage::Learn) { c.more.push((HIDE, "Hide this")); }
     // Only keys that really belong to Vanta right now are promised.
-    c.keys.extend(c.more.iter().filter(|k| own.contains(&k.0)).map(|k| (k.0.to_string(), k.1.to_string())));
+    c.keys.extend(c.more.iter().filter(|k| own.contains(&k.0)).map(|k| (key_of(cfg, k.0).to_string(), k.1.to_string())));
     Some(c)
 }
 fn place(c: &Change) -> String { if c.menu.is_empty() { c.name.clone() } else { c.menu.clone() } }
@@ -741,11 +749,13 @@ fn place(c: &Change) -> String { if c.menu.is_empty() { c.name.clone() } else { 
 pub struct Card { pub title: String, pub rows: Vec<[String; 3]>, pub note: String, pub keys: Vec<(String, String)>, /// Rows that are already set.
     pub done: Vec<bool>, /// Keys that are Vanta's only while this card is shown.
     pub more: Vec<(&'static str, &'static str)> }
-pub const HIDE: &str = "Alt+F6";
-pub const RESTART: &str = "Alt+F5";
-pub const LEARN: &str = "Alt+F3";
+/// What the keys on the card do. Which keys they are stands in the settings.
+pub const HIDE: &str = "hide";
+pub const RESTART: &str = "apply";
+pub const LEARN: &str = "learn";
 /// A key of its own: on one key, "apply" and "put back" were mixed up.
-pub const BACK: &str = "Alt+Shift+F5";
+pub const BACK: &str = "back";
+pub fn key_of<'a>(c: &'a Config, what: &str) -> &'a str { match what { HIDE => &c.key_hide, BACK => &c.key_back, LEARN => &c.key_learn, _ => &c.key_apply } }
 
 /// Keeps gaming mode on while the game is only restarting.
 pub fn holds(l: &Live) -> bool { l.tune.stage.restarting() }

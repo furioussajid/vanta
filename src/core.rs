@@ -94,7 +94,7 @@ impl Core {
         // Good news leaves by itself; a hidden card has an old date.
         let end = match l.tune.stage { Stage::Done if !l.tune.worse => 90, Stage::Failed => 20, _ => 1800 };
         if since.elapsed().as_secs() >= end { return None; }
-        crate::tuner::card(&l.tune, &self.cfg.read().unwrap().key_tune, own)
+        crate::tuner::card(&l.tune, &self.cfg.read().unwrap(), own)
     }
     pub fn flash(&self) -> Option<(String, bool)> { let mut f = self.flash.lock().unwrap(); if f.as_ref().is_some_and(|f| f.2 < Instant::now()) { *f = None; } f.as_ref().map(|f| (f.0.clone(), f.1)) }
     /// Shows a message on the screen itself, for things done by hotkey during a game.
@@ -562,6 +562,7 @@ impl Core {
                         self.bench.store(false, Relaxed);
                         { let mut l = self.live.write().unwrap(); if l.tune.stage.measuring() || l.tune.stage == crate::tuner::Stage::Learn { l.tune.stage = crate::tuner::Stage::Failed; l.tune.note = "The game closed before the measurement was done.".into(); } }
                         self.learn_over();
+                        *self.views.lock().unwrap() = Default::default();
                         if held.is_none() { self.declined.store(false, Relaxed); }
                         { let mut l = self.live.write().unwrap(); l.game = None; l.fps = 0.0; l.low1 = 0.0; l.latency = None; l.frame_graph.clear(); }
                         let start = p.log.start;
@@ -628,7 +629,6 @@ impl Core {
         thread::spawn(move || if let Some(p) = c.settings_of(&g, &exe) {
             let (k, news) = crate::known::check(&g.id, &exe, &p);
             crate::known::begin(&g.id, &p);
-            c.learn_watch(&g, &exe, &p);
             if k.updated { tune::diary(&format!("{}: updated. {}", g.name, k.text().unwrap_or("The settings file still fits.".into()))); }
             if news && let Some(s) = k.text() { c.say_on_screen(if k.stop { "Game updated: Vanta does not know its settings file any more" } else { "Game updated: some settings are gone from its file" }, false); c.notify(format!("{}: {s}", g.name)); }
         });

@@ -1026,10 +1026,11 @@ impl App {
                     None => {}
                 }
             }
-            let all: Vec<String> = (0..5).map(|i| self.key_mut(i).clone()).collect();
-            for (i, n) in ["Overlay", "Save replay", "AI help", "Benchmark", "Tune the game"].into_iter().enumerate() {
+            let all: Vec<String> = (0..KEYS.len()).map(|i| self.key_mut(i).clone()).collect();
+            for (i, (n, help)) in KEYS.iter().copied().enumerate() {
+                if i == 6 { t.dim(ui, "The next three belong to the card over the game and are Vanta's only while the card offers them."); }
                 ui.horizontal(|ui| {
-                    cell(ui, 130.0, n);
+                    cell(ui, 170.0, n).on_hover_text(help);
                     let on = self.rec == Some(i);
                     let s = if on { "Press the keys" } else if all[i].is_empty() { "Off" } else { &all[i] };
                     if ui.add_sized([170.0, 32.0], Button::new(RichText::new(s).font(bold(17.0))).selected(on)).clicked() { self.rec = if on { None } else { Some(i) }; }
@@ -1038,7 +1039,7 @@ impl App {
                     else if d.live.taken.contains(&all[i]) { ui.label(RichText::new("Another program uses these keys").color(WARM)); }
                 });
             }
-            if ui.button("Use the standard keys").clicked() { let c = Config::default(); (self.cfg.key_overlay, self.cfg.key_replay, self.cfg.key_help, self.cfg.key_bench, self.cfg.key_tune) = (c.key_overlay, c.key_replay, c.key_help, c.key_bench, c.key_tune); h = true; }
+            if ui.button("Use the standard keys").clicked() { let c = Config::default(); let k = &mut self.cfg; (k.key_overlay, k.key_replay, k.key_help, k.key_bench, k.key_tune, k.key_learn, k.key_apply, k.key_back, k.key_hide) = (c.key_overlay, c.key_replay, c.key_help, c.key_bench, c.key_tune, c.key_learn, c.key_apply, c.key_back, c.key_hide); h = true; }
             t.dim(ui, "Use Ctrl, Alt or Shift with a letter, a number or F1 to F12. If another program holds a standard key, Vanta moves to a free one by itself.");
         });
         t.section(ui, "Controller", "Xbox controllers and others that Windows treats as one.", |ui| {
@@ -1049,7 +1050,7 @@ impl App {
         });
         self.changed(h);
     }
-    fn key_mut(&mut self, i: usize) -> &mut String { let c = &mut self.cfg; match i { 0 => &mut c.key_overlay, 1 => &mut c.key_replay, 2 => &mut c.key_help, 3 => &mut c.key_bench, _ => &mut c.key_tune } }
+    fn key_mut(&mut self, i: usize) -> &mut String { let c = &mut self.cfg; match i { 0 => &mut c.key_overlay, 1 => &mut c.key_replay, 2 => &mut c.key_help, 3 => &mut c.key_bench, 4 => &mut c.key_tune, 5 => &mut c.key_learn, 6 => &mut c.key_apply, 7 => &mut c.key_back, _ => &mut c.key_hide } }
     fn more_settings(&mut self, ui: &mut Ui, t: &Skin) {
         let mut h = false;
         t.section(ui, "Phone remote", "Control this PC from your phone's browser.", |ui| {
@@ -1064,6 +1065,9 @@ impl App {
 const BACKDROPS: &[(Backdrop, &str)] = &[(Backdrop::Off, "Off"), (Backdrop::Home, "On Home"), (Backdrop::All, "Everywhere")];
 
 /// Keys pressed, as text such as "Ctrl+Alt+F9". Letters and numbers need Ctrl or Alt.
+/// The order `key_mut` counts in.
+const KEYS: [(&str, &str); 9] = [("Overlay", "Shows or hides the FPS overlay"), ("Save replay", "Saves the last seconds"), ("AI help", "Opens the panel beside the game"), ("Benchmark", "Starts or stops a benchmark"), ("Tune the game", "Measures the game, then goes on to the next step"),
+    ("Learn costs", "Starts the test that measures what each setting costs. During the test it passes over a setting"), ("Set list and restart", "Vanta writes the list into the game's settings file and starts the game again"), ("Old settings back", "After a slower result"), ("Hide the card", "Hides the card over the game")];
 fn combo(k: Key, m: Modifiers) -> Option<String> {
     let n = k.name();
     let f = n.strip_prefix('F').and_then(|x| x.parse::<u32>().ok()).is_some_and(|x| (1..=24).contains(&x));

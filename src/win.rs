@@ -232,7 +232,7 @@ fn exact_hz(name: &[u16; 32]) -> Option<f32> {
             let mut n: DISPLAYCONFIG_SOURCE_DEVICE_NAME = std::mem::zeroed();
             n.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32, adapterId: x.sourceInfo.adapterId, id: x.sourceInfo.id };
             let r = x.targetInfo.refreshRate;
-            (DisplayConfigGetDeviceInfo(&mut n.header) == 0 && n.viewGdiDeviceName == *name && r.Denominator > 0).then(|| (r.Numerator as f32 / r.Denominator as f32 + 0.005).floor())
+            (DisplayConfigGetDeviceInfo(&mut n.header) == 0 && n.viewGdiDeviceName == *name && r.Denominator > 0).then(|| (r.Numerator as f32 / r.Denominator as f32).round())
         }).filter(|h| *h >= 20.0)
     }
 }

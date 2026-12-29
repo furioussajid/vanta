@@ -141,7 +141,7 @@ impl App {
         art::know(d.games.iter().chain(&past).filter_map(|g| h.art(g).map(|(key, cover, wide, steam)| (g.id.clone(), art::Known { key, cover, wide, steam }))).collect());
         self.shelf = Shelf { games: d.games.clone(), typed: self.cfg.own_times.clone(), from: h, stats, past };
     }
-    fn leave_game(&mut self) { self.open = None; self.options = None; self.picker = None; }
+    fn leave_game(&mut self) { self.open = None; self.options = None; self.picker = None; self.views = Default::default(); }
     pub fn cmd(&self, c: Cmd) {
         // This window is in front now and passes that right on, or the game may open behind it.
         if matches!(c, Cmd::Launch { .. }) { unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); } }

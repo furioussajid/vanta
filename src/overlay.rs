@@ -418,21 +418,21 @@ mod tests {
             assert!(p.width() > 200);
             if let Ok(d) = std::env::var("VANTA_SHOTS") { p.save_png(format!("{d}/note_{n}.png")).unwrap(); }
         }
-        use crate::{tune::{Change, Shot}, tuner::{Stage, Tuning, card}};
+        use crate::{tune::{Change, Shot}, tuner::{BACK, HIDE, LEARN, RESTART, Stage, Tuning, card}};
         let ch = |a: &str, b: &str, c: &str| Change { name: a.into(), from: b.into(), to: c.into(), ..Default::default() };
         let s = |fps| Some(Shot { fps, ..Default::default() });
         let t = Tuning { stage: Stage::Plan, auto: true, read: vec![("Lighting".into(), "Cinematic".into()), ("Shadows".into(), "Medium".into())], saved: 1_790_000_000, done: vec![true, false, false], expect: 71.0, before: s(57.0), changes: vec![ch("Video > Upscale Mode", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.0"), ch("Graphics > Lighting Quality", "Cinematic", "High"), ch("Graphics > Shadow Quality", "Medium", "Low")], ..Default::default() };
         for (n, t) in [("plan", t.clone()), ("worse", Tuning { stage: Stage::Done, worse: true, after: s(50.0), note: "Slower than before. Put the old settings back, or measure again if this was a heavier place than before.".into(), ..t.clone() }), ("again", Tuning { stage: Stage::Again, note: "3 set.".into(), ..t })] {
-            let d = card(&t, "Alt+F7", &["Alt+F6", "Alt+F5", "Alt+Shift+F5"]).unwrap();
+            let d = card(&t, &Config::default(), &[HIDE, RESTART, BACK]).unwrap();
             assert_eq!(d.keys.len(), if n == "again" { 2 } else { 3 });
             // One key never stands for both directions.
-            assert_eq!((d.more.iter().any(|k| k.0 == "Alt+F5"), d.more.iter().any(|k| k.0 == "Alt+Shift+F5")), (n == "plan", n == "worse"));
+            assert_eq!((d.more.iter().any(|k| k.0 == RESTART), d.more.iter().any(|k| k.0 == BACK)), (n == "plan", n == "worse"));
             let p = draw_card(&Config::default(), &d, &f, &b);
             assert!(p.width() > 300 && p.height() > 100);
             if let Ok(d) = std::env::var("VANTA_SHOTS") { p.save_png(format!("{d}/card_{n}.png")).unwrap(); }
         }
         let learn = Tuning { stage: Stage::Learn, trial: crate::learn::Trial { place: "Graphics > Volumetric Fog Quality".into(), from: "Ultra".into(), to: "Medium".into(), n: 2, of: 6, seen: false }, note: "Shadows is free here.".into(), ..Default::default() };
-        let d = card(&learn, "Alt+F7", &["Alt+F6", "Alt+F3"]).unwrap();
+        let d = card(&learn, &Config::default(), &[HIDE, LEARN]).unwrap();
         assert!(d.rows.len() == 1 && d.keys.len() == 3 && d.note.contains("press Apply"));
         if let Ok(p) = std::env::var("VANTA_SHOTS") { draw_card(&Config::default(), &d, &f, &b).save_png(format!("{p}/card_learn.png")).unwrap(); }
         for theme in [ThemeKind::Minimal, ThemeKind::Neon, ThemeKind::Glass] {

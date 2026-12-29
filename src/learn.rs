@@ -30,7 +30,7 @@ impl Learner {
     /// A change that could not be measured. Going back over it shows the same cost, so that is asked for next.
     fn turn(&mut self) {
         self.since = None;
-        if let Some(t) = self.todo.front_mut() && self.look.places.iter().any(|p| *p == *t) { std::mem::swap(&mut t.1, &mut self.came); }
+        if let Some(t) = self.todo.front_mut() && self.look.places.contains(t) { std::mem::swap(&mut t.1, &mut self.came); }
     }
 }
 
@@ -57,16 +57,20 @@ fn stamp(f: &std::path::Path) -> Option<SystemTime> { std::fs::metadata(f).and_t
 fn choose(p: &Profile, max: usize) -> VecDeque<(String, usize)> {
     let mut v: Vec<(f32, String, usize)> = p.ladders.iter().filter(|l| l.sure && !l.measured() && !matches!(l.kind, Kind::Textures | Kind::Model) && l.id != tune::RECONSTRUCTION).map(|l| {
         let low = l.lowest();
-        let to = if l.at >= low + 2 { l.at - 2 } else if l.at > low { l.at - 1 } else { (l.at + 2).min(l.steps.len() - 1) };
-        (l.weight(), l.id.clone(), to)
+        // What the full resolution costs decides whether upscaling is needed at all.
+        let to = if l.kind == Kind::Upscale && l.at + 1 < l.steps.len() { l.steps.len() - 1 } else if l.at >= low + 2 { l.at - 2 } else if l.at > low { l.at - 1 } else { (l.at + 2).min(l.steps.len() - 1) };
+        (l.weight() + (l.kind == Kind::Upscale) as u8 as f32, l.id.clone(), to)
     }).collect();
     v.sort_by(|a, b| b.0.total_cmp(&a.0));
-    v.into_iter().take(max).map(|x| (x.1, x.2)).collect()
+    let mut all: VecDeque<_> = v.into_iter().take(max).map(|x| (x.1, x.2)).collect();
+    // From the full resolution down to the lowest shows what the levels in between cost.
+    if let Some(i) = p.ladders.iter().find(|l| l.kind == Kind::Upscale).and_then(|l| all.iter().position(|t| t.0 == l.id && t.1 > l.lowest())) { let t = (all[i].0.clone(), 0); all.insert(i + 1, t); }
+    all
 }
 
 impl Core {
-    /// Begins to watch the settings file of a game that was just started.
-    pub fn learn_watch(&self, g: &Game, exe: &str, p: &Profile) {
+    /// Begins to watch the settings file of the running game.
+    fn learn_watch(&self, g: &Game, exe: &str, p: &Profile) {
         *self.learner.lock().unwrap() = Some(Learner { game: g.clone(), exe: exe.into(), file: p.doc.path.clone(), saved: stamp(&p.doc.path), look: Look::new(p), ms: VecDeque::new(), since: None, tries: 0, todo: VecDeque::new(), of: 0, done: 0, came: 0 });
     }
     pub fn learn_over(&self) { *self.learner.lock().unwrap() = None; }
@@ -85,7 +89,7 @@ impl Core {
         let exe = self.running(&g).and_then(win::process_path).unwrap_or(g.exe.clone());
         let p = self.settings_of(&g, &exe).ok_or("Vanta cannot read this game's settings file, so it cannot see what you change.")?;
         if !self.learner.lock().unwrap().as_ref().is_some_and(|l| l.game.id == g.id) { self.learn_watch(&g, &exe, &p); }
-        let todo = choose(&p, 6);
+        let todo = choose(&p, 8);
         if let Some(l) = self.learner.lock().unwrap().as_mut() { (l.of, l.done, l.since, l.tries) = (todo.len(), 0, None, 0); l.todo = todo; }
         {
             let t = &mut self.live.write().unwrap().tune;
@@ -118,6 +122,8 @@ impl Core {
     /// The costs are known. With a measured session the list is made at once, otherwise that comes next.
     pub fn learn_end(self: &Arc<Self>) {
         let (exe, g) = { let l = self.learner.lock().unwrap(); let Some(l) = l.as_ref() else { return }; (l.exe.clone(), l.game.clone()) };
+        // Watching costs a little work each second, so it ends with the test.
+        self.learn_over();
         self.live.write().unwrap().tune.trial = Trial::default();
         if !self.plan_learned(&g, &exe) {
             let mut l = self.live.write().unwrap();
@@ -137,7 +143,7 @@ impl Core {
 
     /// Looks at the file about once a second.
     pub fn learn_tick(self: &Arc<Self>) {
-        let guided = self.live.read().unwrap().tune.stage == Stage::Learn;
+        if self.live.read().unwrap().tune.stage != Stage::Learn { if self.learner.lock().unwrap().is_some() { self.learn_over(); } return; }
         let mut over = false;
         let mut say = None;
         {
@@ -152,7 +158,7 @@ impl Core {
                 if let Some(p) = self.settings_of(&l.game, &l.exe) {
                     let new = Look::new(&p);
                     let old = std::mem::replace(&mut l.look, new);
-                    if guided && differs(&old, &l.look) {
+                    if differs(&old, &l.look) {
                         l.tries = 0;
                         // Changed again before the last one was measured: only the pair as a whole would be known.
                         if l.since.is_some() || !self.game_front.load(Relaxed) { l.turn(); say = Some("That was too soon after the last change, so it did not count.".into()); over = true; }
@@ -160,7 +166,6 @@ impl Core {
                     }
                 }
             }
-            if !guided { l.since = None; }
             if let Some((t, _)) = &l.since && t.elapsed().as_secs_f32() > settle() + span() * (1.0 + l.tries as f32) {
                 let part = |from: f32, to: f32| l.ms.iter().filter(|x| { let d = if x.0 >= *t { (x.0 - *t).as_secs_f32() } else { -(*t - x.0).as_secs_f32() }; d >= from && d < to }).map(|x| x.1).collect::<Vec<_>>();
                 let start = settle() + span() * l.tries as f32;
@@ -177,7 +182,6 @@ impl Core {
                 }
             }
         }
-        if !guided { return; }
         if let Some(s) = say { let mut l = self.live.write().unwrap(); l.tune.note = s; l.tune.trial.seen = false; }
         if over { self.learn_next(); }
     }

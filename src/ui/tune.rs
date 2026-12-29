@@ -128,8 +128,9 @@ impl App {
             t.dim(ui, "Tune with AI sends the game's name, its graphics settings, your FPS and the names of your graphics card and processor to Google.");
         });
         t.section(ui, "How it works", "", |ui| {
+            t.dim(ui, "The full resolution comes first. DLSS or other upscaling is used only when good-looking settings alone do not reach the goal: Quality, then Balanced, and Performance only when nothing else is enough.");
             t.dim(ui, "Move while Vanta measures. Crowds, water and thick plants are the slowest places, and the goal has to hold there, not only where you stand still.");
-            t.dim(ui, "Learn costs: you change a few settings one by one in the game's menu, and Vanta measures what each really costs on this PC. Then it lowers only what gains speed and leaves free settings high. Settings Vanta did not know join the list this way.");
+            t.dim(ui, "Learn costs is a price check. The same setting can cost 10 FPS in one game and nothing in another. You change a few settings one by one in the game's menu, and Vanta notes how many FPS each one costs. After that it lowers only the dear ones and leaves the free ones high.");
             t.dim(ui, "A list over the game shows what to set in the game's own menu. Vanta never clicks in the game. For known games it reads the settings file and ticks off what you have set.");
             t.dim(ui, "Known games: Vanta can also write the settings file itself. The game must restart for that, because games read this file only when they start. A copy of the old file is kept, and Undo brings the old settings back.");
             t.dim(ui, "Other games and games with anti-cheat: you get the list only. After setting it, measure again. You can go on round after round, until the game holds your screen's speed with a good 1% low. Settings never go below the point where the game starts to look bad. If the game got slower, Vanta says so and offers the way back.");
@@ -138,7 +139,7 @@ impl App {
 
     /// Only for games whose settings file Vanta can read, which the core says when it is pressed.
     fn learn_button(&mut self, ui: &mut Ui, d: &Data) {
-        if ui.add_enabled(d.live.game.is_some(), Button::new("Learn costs")).on_hover_text("Change up to 6 settings one by one in the game's menu. Vanta measures what each costs on this PC. About 2 minutes.").clicked() { self.cmd(Cmd::TuneLearn); }
+        if ui.add_enabled(d.live.game.is_some(), Button::new("Learn costs")).on_hover_text("Change up to 9 settings one by one in the game's menu. Vanta measures what each costs on this PC. About 2 minutes.").clicked() { self.cmd(Cmd::TuneLearn); }
     }
 
     fn tune_plan(&mut self, ui: &mut Ui, t: &Skin, s: &Tuning) {
@@ -159,7 +160,7 @@ impl App {
                 if t.primary(ui, "I set them. Measure again").clicked() { self.cmd(Cmd::TuneReady); }
                 if s.auto { if ui.button("I saved. Set them and restart").clicked() { self.cmd(Cmd::TuneApply); } }
                 else if ui.button("Restart the game").on_hover_text("For games that use new settings only after a restart. Save first.").clicked() { self.cmd(Cmd::TuneRestart); }
-                if !s.read.is_empty() && ui.button("Learn costs first").on_hover_text("Change up to 6 settings one by one in the game's menu, and Vanta measures what each costs on this PC. The list is then made again.").clicked() { self.cmd(Cmd::TuneLearn); }
+                if !s.read.is_empty() && ui.button("Learn costs first").on_hover_text("Change up to 9 settings one by one in the game's menu, and Vanta measures what each costs on this PC. The list is then made again.").clicked() { self.cmd(Cmd::TuneLearn); }
                 if ui.button("Cancel").clicked() { self.cmd(Cmd::TuneStop); }
             });
         });
