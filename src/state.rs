@@ -34,5 +34,7 @@ pub struct Live {
     pub tune: Tuning,
     /// The game an AI is making a setup for, by id.
     pub asking: String,
+    /// Why the last question to the AI brought nothing, and the game it was for.
+    pub ask_error: String, pub ask_game: String,
     pub update: Update,
 }

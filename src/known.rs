@@ -1,6 +1,6 @@
 //! What Vanta remembers about tuning a game: how much its settings really bring on this PC,
 //! whether an update changed the settings file, and the setups the user saved.
-use crate::{config, history, library::Game, trend, tune::{self, Change, Edit, Profile, Shot}};
+use crate::{config, history, library::Game, trend, tune::{self, Change, Edit, Goal, Profile, Shot}};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -19,15 +19,25 @@ pub struct Known {
     pub scale: f32, pub rounds: u32,
     /// A session and the settings it was played with. Ready-made setups are worked out from it.
     pub base: Option<Base>,
+    /// The ready-made setups. Once worked out they stay, until the game is tested again.
+    pub ready: Vec<Ready>, before: Option<Ready>,
     /// Settings when the running session began.
     start: Vec<(String, String)>,
 }
+/// One ready-made setup: id and value of each setting, and the FPS it should bring.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ready { pub goal: Goal, pub at: Vec<(String, String)>, pub fps: f32, pub when: i64, /// Comes from the test in the game, not from an ordinary session.
+    pub tested: bool }
+/// Where each setting has to go. What the list does not name stays as it is.
+pub fn places(p: &Profile, at: &[(String, String)]) -> Vec<usize> { p.ladders.iter().map(|l| at.iter().find(|a| a.0 == l.id).and_then(|a| l.steps.iter().position(|s| s.label == a.1)).unwrap_or(l.at)).collect() }
+fn labels(p: &Profile, at: &[usize]) -> Vec<(String, String)> { p.ladders.iter().zip(at).filter(|(l, a)| l.sure || **a != l.at).map(|(l, &a)| (l.id.clone(), l.steps[a].label.clone())).collect() }
 /// Speed of the game with known settings, given as id and value.
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Base { pub shot: Shot, pub at: Vec<(String, String)>, pub when: i64 }
-impl Base { pub fn places(&self, p: &Profile) -> Vec<usize> { p.ladders.iter().map(|l| self.at.iter().find(|a| a.0 == l.id).and_then(|a| l.steps.iter().position(|s| s.label == a.1)).unwrap_or(l.at)).collect() } }
-impl Default for Known { fn default() -> Self { Self { app: String::new(), exe: String::new(), build: String::new(), keys: vec![], form: String::new(), told: String::new(), scale: 1.0, rounds: 0, base: None, start: vec![] } } }
+impl Base { pub fn places(&self, p: &Profile) -> Vec<usize> { places(p, &self.at) } }
+impl Default for Known { fn default() -> Self { Self { app: String::new(), exe: String::new(), build: String::new(), keys: vec![], form: String::new(), told: String::new(), scale: 1.0, rounds: 0, base: None, ready: vec![], before: None, start: vec![] } } }
 
 /// Result of looking at the settings file after an update.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -84,7 +94,6 @@ fn told(p: &Profile) -> Vec<(String, String)> { p.ladders.iter().map(|l| (l.id.c
 pub fn begin(id: &str, p: &Profile) { change(id, |k| k.start = told(p)); }
 /// Keeps the speed of a session, if its settings stayed the same from start to end.
 pub fn ended(id: &str, p: &Profile, shot: Shot) { change(id, |k| if std::mem::take(&mut k.start) == told(p) && shot.fps > 0.0 { k.base = Some(Base { shot, at: told(p), when: history::now() }); }); }
-pub fn measured(id: &str, p: &Profile, shot: Shot) { change(id, |k| k.base = Some(Base { shot, at: told(p), when: history::now() })); }
 /// The best known session. Reports from before count, if the settings file has not changed since.
 pub fn base(g: &Game, p: &Profile) -> Option<Base> {
     get(&g.id).and_then(|k| k.base).or_else(|| {
@@ -94,6 +103,40 @@ pub fn base(g: &Game, p: &Profile) -> Option<Base> {
         (tune::saved(&p.doc.path) <= when + r.secs as i64 + 120).then(|| Base { shot: Shot::from(&r), at: told(p), when })
     })
 }
+
+const GOALS: [Goal; 3] = [Goal::Screen, Goal::Speed, Goal::Looks];
+fn work_out(k: &mut Known, p: &Profile, b: &Base, hz: f32, tested: bool, skip: impl Fn(&Known, Goal) -> bool) {
+    let from = b.places(p);
+    for g in GOALS {
+        if skip(k, g) { continue; }
+        let at = tune::ready(&p.ladders, Some((&b.shot, &from)), g.fps(hz, p.cap), Some(g), k.scale, None);
+        let r = Ready { goal: g, at: labels(p, &at), fps: tune::expected(&p.ladders, &b.shot, &from, &at, k.scale), when: b.when, tested };
+        k.ready.retain(|r| r.goal != g);
+        k.ready.push(r);
+    }
+}
+/// Works out the setups that are missing, if a session is known. Those that are there stay as they are.
+pub fn fill(g: &Game, p: &Profile, hz: f32) {
+    let Some(b) = base(g, p) else { return };
+    change(&g.id, |k| { if k.base.is_none() { k.base = Some(b.clone()); } work_out(k, p, &b, hz, false, |k, g| k.ready.iter().any(|r| r.goal == g)); });
+}
+/// The test in the game chose these places for a goal. The other setups follow from the same measurement.
+pub fn tested(id: &str, p: &Profile, shot: Shot, goal: Goal, at: &[usize], fps: f32, hz: f32) {
+    change(id, |k| {
+        let now = history::now();
+        let b = Base { shot, at: told(p), when: now };
+        k.base = Some(b.clone());
+        // Should the new list turn out slower, what was measured just now is the better one.
+        let here: Vec<usize> = p.ladders.iter().map(|l| l.at).collect();
+        k.before = Some(Ready { goal, at: labels(p, &here), fps: shot.fps, when: now, tested: true });
+        work_out(k, p, &b, hz, true, |_, g| g == goal);
+        k.ready.retain(|r| r.goal != goal);
+        k.ready.push(Ready { goal, at: labels(p, at), fps, when: now, tested: true });
+    });
+}
+pub fn slower(id: &str) { change(id, |k| if let Some(b) = k.before.take() { k.ready.retain(|r| r.goal != b.goal); k.ready.push(b); }); }
+/// The places a ready-made setup holds, if it was worked out.
+pub fn ready(id: &str, goal: Goal) -> Option<Ready> { get(id)?.ready.into_iter().find(|r| r.goal == goal) }
 
 // ---- setups ----------------------------------------------------------------
 /// The graphics settings of a game under a name.
@@ -106,7 +149,7 @@ pub struct Setup { pub name: String, pub when: i64, pub shot: Option<Shot>, /// 
     pub ai: bool, pub why: Vec<(String, String)>, pub tips: Vec<tune::Tip>, pub sources: Vec<(String, String)>,
     /// The FPS it aims for, 0 for none.
     pub fps: f32 }
-/// Setups made by an AI start with this.
+/// The name of the setup an AI makes. Each game has one.
 pub const AI: &str = "AI preset";
 const SETUPS: &str = "setups.json";
 pub fn setups(id: &str) -> Vec<Setup> { config::load::<BTreeMap<String, Vec<Setup>>>(SETUPS).unwrap_or_default().remove(id).unwrap_or_default() }
@@ -127,6 +170,10 @@ pub fn save(id: &str, name: &str, p: &Profile, shot: Option<Shot>) -> Result<(),
 }
 pub fn put(id: &str, s: Setup) -> Result<(), String> {
     edit(id, |v| match v.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&s.name)) { Some(x) => *x = s, None => v.push(s) })
+}
+/// Values the user changed in an existing setup. What else it holds stays.
+pub fn revise(id: &str, name: &str, values: &[(String, String)]) -> Result<(), String> {
+    edit(id, |v| if let Some(s) = v.iter_mut().find(|s| s.name == name) { for x in &mut s.values { if let Some(n) = values.iter().find(|n| n.0 == x.0) { x.2 = n.1.clone(); } } })
 }
 pub fn delete(id: &str, name: &str) -> Result<(), String> { edit(id, |v| v.retain(|s| s.name != name)) }
 impl Setup {
@@ -161,6 +208,30 @@ mod tests {
         assert!(!judge(&mut k, "g.exe", "3", &b).1 && judge(&mut k, "g.exe", "3", &b).0.lost.len() == 1);
         let mut k2 = Known { form: "other".into(), build: "1".into(), app: env!("CARGO_PKG_VERSION").into(), exe: "g.exe".into(), ..Default::default() };
         assert!(judge(&mut k2, "g.exe", "2", &a).0.stop);
+    }
+    #[test]
+    fn ready_setups_stay_when_the_file_changes() {
+        let (played, other) = (sample_profile("High", true), sample_profile("Ultra", true));
+        let shot = Shot { fps: 70.0, low1: 56.0, cpu: 40.0, core: 60.0, gpu: Some(98.0), vram: Some(5.0), vram_total: Some(12.0) };
+        let id = format!("Test:ready{}", std::process::id());
+        let here: Vec<usize> = played.ladders.iter().map(|l| l.at).collect();
+        let mut at = here.clone();
+        at[0] -= 1;
+        tested(&id, &played, shot, Goal::Screen, &at, 76.0, 74.0);
+        let first = ready(&id, Goal::Screen).unwrap();
+        assert!(first.tested && first.fps == 76.0 && places(&played, &first.at) == at && ready(&id, Goal::Speed).is_some());
+        // Another setup was used in between: the tested one still means the same values.
+        assert_eq!(places(&other, &first.at), at);
+        let g = Game { id: id.clone(), name: "Zzz".into(), store: "Manual".into(), dir: String::new(), launch: String::new(), exe: String::new(), anti_cheat: false };
+        fill(&g, &other, 74.0);
+        ended(&id, &other, Shot { fps: 40.0, ..shot });
+        assert_eq!(ready(&id, Goal::Screen).unwrap(), first);
+        // The list made the game slower: back to what was measured.
+        slower(&id);
+        assert_eq!(places(&other, &ready(&id, Goal::Screen).unwrap().at), here);
+        let mut a = all();
+        a.remove(&id);
+        config::save(FILE, &a).unwrap();
     }
     #[test]
     fn a_setup_leads_back_to_its_values() {

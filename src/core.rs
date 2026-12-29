@@ -14,6 +14,8 @@ pub enum Cmd {
     SetupSave { id: String, name: String }, SetupUse { id: String, name: String }, SetupDelete { id: String, name: String },
     /// A list made in the window: id and value of each setting, and the FPS it aims for.
     SetupApply { id: String, name: String, values: Vec<(String, String)>, fps: f32 }, SetupKeep { id: String, name: String, values: Vec<(String, String)>, fps: f32 },
+    /// Works out the ready-made setups that are missing.
+    SetupFill { id: String },
     SetupAsk { id: String, goal: Option<tune::Goal>, fps: f32, wish: String }, SavesCopy { id: String }, SavesBack { id: String, stamp: String },
     /// Only in the hidden test mode.
     TuneTry { shot: crate::tune::Shot, id: String, exe: String, ai: bool },
@@ -177,7 +179,12 @@ impl Core {
             Cmd::TuneAnswer { text } => self.tune_answer(&text)?,
             Cmd::SetupSave { id, name } => self.setup_save(&id, &name)?,
             Cmd::SetupUse { id, name } => self.setup_use(&id, &name)?,
-            Cmd::SetupApply { id, name, values, fps } => self.setup_apply(&id, crate::known::Setup { name, fps, values: values.into_iter().map(|v| (v.0, String::new(), v.1)).collect(), ..Default::default() })?,
+            Cmd::SetupFill { id } => { let g = self.game(&id)?; if let Ok((_, p)) = self.setup_file(&g) { crate::known::fill(&g, &p, win::screen_hz(0)); } }
+            Cmd::SetupApply { id, name, values, fps } => {
+                // Saved first, so the AI preset holds what the game gets.
+                if name == crate::known::AI { crate::known::revise(&id, &name, &values)?; }
+                self.setup_apply(&id, crate::known::Setup { name, fps, values: values.into_iter().map(|v| (v.0, String::new(), v.1)).collect(), ..Default::default() })?;
+            }
             Cmd::SetupKeep { id, name, values, fps } => self.setup_keep(&id, &name, values, fps)?,
             Cmd::SetupAsk { id, goal, fps, wish } => self.setup_ask(&id, goal, fps, &wish)?,
             Cmd::SetupDelete { id, name } => crate::known::delete(&id, &name)?,
@@ -591,7 +598,7 @@ impl Core {
             // Some games still write for a moment after their window is gone.
             thread::sleep(Duration::from_secs(5));
             // Not finding a folder is no reason to interrupt: the game's page says so.
-            if let Some(p) = c.settings_of(&g, &exe) { crate::known::ended(&g.id, &p, shot); }
+            if let Some(p) = c.settings_of(&g, &exe) { crate::known::ended(&g.id, &p, shot); crate::known::fill(&g, &p, win::screen_hz(0)); }
             let cfg = c.config();
             if cfg.save_backup && saves::find(&g, &exe, &cfg).is_some() && let Err(e) = c.copy_saves(&g, &exe) {
                 // The same trouble is told once, not after every session.

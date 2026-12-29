@@ -1,5 +1,5 @@
 //! Tuning a game from start to end: measure, plan, close and change, start again, measure again.
-use crate::{assistant, config::AntiCheat, core::{Core, encode, spawn_self}, history, known, library::{self, Game, same_game}, sensors, state::Live, tune::{self, RECONSTRUCTION, Change, Edit, Goal, Kind, Ladder, Need, Profile, Record, Shot, Tip}, win};
+use crate::{assistant, config::{Aim, AntiCheat}, core::{Core, encode, spawn_self}, history, known, library::{self, Game, same_game}, sensors, state::Live, tune::{self, RECONSTRUCTION, Change, Edit, Goal, Kind, Ladder, Need, Profile, Record, Shot, Tip}, win};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, sync::{Arc, atomic::Ordering::Relaxed}, thread, time::{Duration, Instant}};
@@ -139,7 +139,7 @@ impl Core {
         self.notify(format!("Setup saved for {}", g.name));
         Ok(())
     }
-    fn setup_file(&self, g: &Game) -> Result<(String, Profile), String> {
+    pub(crate) fn setup_file(&self, g: &Game) -> Result<(String, Profile), String> {
         let exe = self.running(g).and_then(win::process_path).or_else(|| known::get(&g.id).map(|k| k.exe).filter(|e| Path::new(e).is_file())).unwrap_or(g.exe.clone());
         let p = self.settings_of(g, &exe).ok_or("Vanta does not know this game's settings file, or may not change it.")?;
         let c = known::state(&g.id, &p);
@@ -167,13 +167,13 @@ impl Core {
     pub fn setup_ask(&self, id: &str, goal: Option<Goal>, fps: f32, wish: &str) -> Result<(), String> {
         let (g, cfg) = (self.game(id)?, self.config());
         if cfg.gemini_key.is_empty() { return Err("Add your free Gemini key on the AI help page first.".into()); }
-        { let mut l = self.live.write().unwrap(); if !l.asking.is_empty() { return Err("Gemini is still working on the last question.".into()); } l.asking = g.id.clone(); }
+        { let mut l = self.live.write().unwrap(); if !l.asking.is_empty() { return Err("Gemini is still working on the last question.".into()); } (l.asking, l.ask_game) = (g.id.clone(), g.id.clone()); l.ask_error.clear(); }
         let r = self.ai_setup(&g, &cfg, goal, fps, wish);
-        self.live.write().unwrap().asking.clear();
-        let s = r?;
-        let name = s.name.clone();
-        known::put(id, s)?;
-        self.notify(format!("{name} is ready for {}", g.name));
+        let r = r.and_then(|s| known::put(id, s));
+        { let mut l = self.live.write().unwrap(); l.asking.clear(); if let Err(e) = &r { l.ask_error = e.clone(); } }
+        tune::diary(&format!("{}: asked the AI, {}", g.name, match &r { Ok(()) => "preset saved", Err(e) => e }));
+        r?;
+        self.notify(format!("The AI preset is ready for {}", g.name));
         Ok(())
     }
     fn ai_setup(&self, g: &Game, cfg: &crate::config::Config, goal: Option<Goal>, fps: f32, wish: &str) -> Result<known::Setup, String> {
@@ -197,12 +197,13 @@ impl Core {
         noted_by_players(&mut q, &guides);
         let (text, web) = assistant::research(cfg, &q, 60)?;
         let a = Advice::read(&text)?;
-        let mut s = known::Setup { name: match goal { Some(Goal::Screen) => known::AI.to_string(), Some(Goal::Speed) => format!("{}, highest FPS", known::AI), Some(Goal::Looks) => format!("{}, best picture", known::AI), None => format!("{}, {fps:.0} FPS", known::AI) },
+        let mut s = known::Setup { name: known::AI.into(),
             when: history::now(), ai: true, fps, sources: if web.is_empty() { guides.into_iter().map(|g| (g.title, g.url)).collect() } else { web }, ..Default::default() };
         if let Some(p) = &p {
             let places = base.as_ref().map(|b| b.places(p));
             let known = base.as_ref().zip(places.as_ref()).map(|(b, at)| (&b.shot, at.as_slice()));
-            let mut at = tune::ready(&p.ladders, known, fps, goal, scale, None);
+            // What the AI leaves out comes from the ready-made setup.
+            let mut at = goal.and_then(|k| known::ready(&g.id, k)).map_or_else(|| tune::ready(&p.ladders, known, fps, goal, scale, None), |r| known::places(p, &r.at));
             for (i, to, why) in a.picks(&p.ladders) { at[i] = to; if !why.is_empty() { s.why.push((p.ladders[i].id.clone(), why)); } }
             // An AI cannot measure. Where its list would miss the goal by far, Vanta takes a little away.
             if let Some((shot, b)) = known && tune::expected(&p.ladders, shot, b, &at, scale) < fps * 0.92 {
@@ -249,7 +250,6 @@ impl Core {
     fn plan(&self, j: &Job, ai: Option<Advice>) {
         let cfg = self.config();
         let p = self.own_profile(j);
-        if let Some(p) = &p { known::measured(&j.game.id, p, j.last); }
         let (read, places, saved) = p.as_ref().map_or_else(Default::default, |p| (p.reading(), p.places(), tune::saved(&p.doc.path)));
         let target = tune::target(cfg.tune_aim, j.hz, p.as_ref().and_then(|p| p.cap));
         let (mut changes, mut tips, mut gain) = (vec![], vec![], 1.0);
@@ -271,6 +271,8 @@ impl Core {
                 self.settled(j, p, &mut at);
                 gain = tune::effect(&p.ladders, &at, j.scale);
             }
+            // This is what "Match my screen" on the game's page stands for from now on.
+            if !by_ai { known::tested(&j.game.id, p, j.last, self.goal(), &at, j.last.fps * gain, j.hz); }
             changes = p.changes(&at, &reasons);
             file = p.doc.path.to_string_lossy().into();
             asked = p.ladders.iter().zip(&at).filter(|(l, a)| l.at != **a).map(|(l, &a)| Asked { id: l.id.clone(), kind: l.kind, to: a, down: a < l.at, written: changes.iter().any(|c| c.name == l.name && !c.edits.is_empty()) }).collect();
@@ -303,6 +305,7 @@ impl Core {
         });
     }
 
+    fn goal(&self) -> Goal { match self.config().tune_aim { Aim::Balanced => Goal::Screen, Aim::Speed => Goal::Speed, Aim::Looks => Goal::Looks } }
     /// The places Vanta's own rules choose for the next round.
     fn pick(&self, j: &Job, p: &Profile, s: &Shot, target: f32) -> Vec<usize> {
         let mut at = tune::choose(&p.ladders, s, target, j.scale).0;
@@ -544,7 +547,7 @@ impl Core {
             if let Err(e) = tune::keep(&j.game.id, (!r.changes.is_empty()).then_some(r)) { self.notify(e); }
             self.tuning_set(|t| t.rev += 1);
         }
-        if j.last.fps < target * 0.97 && real < -0.04 { return self.slower(&j, shot); }
+        if j.last.fps < target * 0.97 && real < -0.04 { if !ai { known::slower(&j.game.id); } return self.slower(&j, shot); }
         // Only a list that was really set says something about the estimate.
         let set = auto || !real_ones_all.is_empty() && seen.len() == real_ones_all.len();
         if planned.abs() > 0.05 && set {
@@ -579,6 +582,8 @@ impl Core {
                 return self.plan(&j, None);
             }
         }
+        // Measured with these settings, so they are the setup for this goal.
+        if !ai && let Some(p) = self.own_profile(&j) { let at: Vec<usize> = p.ladders.iter().map(|l| l.at).collect(); known::tested(&j.game.id, &p, shot, self.goal(), &at, shot.fps, j.hz); }
         notes.push(ending(&shot, target, self.own_profile(&j).is_some_and(|p| p.title == "Crimson Desert")));
         self.tuning_set(|t| { t.stage = Stage::Done; t.note = notes.join(" "); });
     }

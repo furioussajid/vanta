@@ -143,6 +143,8 @@ fn list(p: &Place, a: &Account, pass: &str) -> Result<Vec<Computer>, Fail> {
     }
 }
 
+/// The real name and the nickname in what a computer sent.
+pub fn split_name(s: &str) -> (&str, &str) { s.strip_suffix(')').and_then(|x| x.split_once(" (")).unwrap_or((s, "")) }
 pub fn windows_name() -> String { std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Computer".into()) }
 /// What this computer itself knows. Nothing that came from the account goes back into it.
 fn mine(games: &[Game], cfg: &Config) -> String {
@@ -175,8 +177,9 @@ pub fn sync(games: &[Game], cfg: &Config) {
 }
 fn exchange(p: &Place, a: &mut Account, games: &[Game], cfg: &Config) -> Result<Vec<Computer>, Fail> {
     let key = pass(p, a)?;
-    // The other computers show the nickname too.
-    let name: String = cfg.computer_names.get(&this_computer()).cloned().unwrap_or_else(windows_name).chars().take(60).collect();
+    // The nickname goes along behind the real name, so the other computers show both.
+    let real: String = windows_name().chars().take(40).collect();
+    let name = match cfg.computer_names.get(&this_computer()) { Some(n) => format!("{real} ({})", n.chars().take(40).collect::<String>()), None => real };
     let (record, settings) = (mine(games, cfg), cfg.portable().to_string());
     let mut h = DefaultHasher::new();
     (&name, &record, &settings).hash(&mut h);
@@ -210,6 +213,11 @@ pub fn delete(password: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_nickname_travels_with_the_name() {
+        assert_eq!(split_name("DESKTOP-1 (Living room (TV))"), ("DESKTOP-1", "Living room (TV)"));
+        assert_eq!(split_name("DESKTOP-1"), ("DESKTOP-1", ""));
+    }
     #[test]
     fn says_what_went_wrong() {
         assert!(Fail::Said("EMAIL_EXISTS".into()).text().contains("already"));
