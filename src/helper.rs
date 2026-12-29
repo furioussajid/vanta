@@ -76,7 +76,8 @@ pub fn ready(port: u16) -> bool {
 pub struct Link { m: Option<Shared>, state: Mutex<(u32, Instant, Instant, u32)> }
 impl Link {
     pub fn new() -> Self {
-        let m = Shared::create(NAME, SIZE);
+        // A copy that runs with test data must not take the helper away from the real one.
+        let m = Shared::create(if std::env::var_os("VANTA_DATA").is_some() { r"Local\VantaLinkTest" } else { NAME }, SIZE);
         if let Some(m) = &m { m.put_u32(4, VERSION); m.put_u32(CORE_PID, std::process::id()); m.put_u32(GAME, 0); m.put_u32(WANT_PAUSED, 0); m.put_u32(TEMP, f32::NAN.to_bits()); m.put_u32(0, MAGIC); }
         let old = Instant::now() - Duration::from_secs(60);
         let head = m.as_ref().map_or(0, |m| m.u32(HEAD));
@@ -86,6 +87,9 @@ impl Link {
     pub fn keep_alive(&self) {
         let Some(m) = &self.m else { return };
         m.put_u32(CORE_BEAT, m.u32(CORE_BEAT).wrapping_add(1));
+        // Another copy of Vanta was here and is gone. The helper stops at once while its number stands there.
+        let (owner, me) = (m.u32(CORE_PID), std::process::id());
+        if owner != me && !win::is_running(owner) { m.put_u32(CORE_PID, me); }
         let mut s = self.state.lock().unwrap();
         let b = m.u32(BEAT);
         if b != s.0 { s.0 = b; s.1 = Instant::now(); }
