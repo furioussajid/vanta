@@ -67,6 +67,19 @@ impl Doc {
         }
         None
     }
+    /// Every key and value directly inside a group, as the file has them.
+    fn pairs(&self, group: &str) -> Vec<(String, String)> {
+        if !self.xml {
+            let mut inside = false;
+            return self.text.lines().filter_map(|l| {
+                let t = l.trim();
+                if t.starts_with('[') && t.ends_with(']') { inside = &t[1..t.len() - 1] == group; return None; }
+                t.split_once('=').filter(|_| inside).map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            }).collect();
+        }
+        let Some(area) = self.text.split_once(&format!("<{group}>")).and_then(|x| x.1.split_once(&format!("</{group}>"))).map(|x| x.0) else { return vec![] };
+        area.split('<').filter_map(|t| t.split(|c: char| c.is_whitespace() || ">/".contains(c)).next().filter(|k| !k.is_empty())).filter_map(|k| Some((k.to_string(), self.get(group, k)?.to_string()))).collect()
+    }
     /// Finds `<key value="x" />` or `<key>x</key>` directly inside `<group>`.
     fn find_xml(&self, group: &str, key: &str) -> Option<Range<usize>> {
         let start = self.text.find(&format!("<{group}>"))? + group.len() + 2;
@@ -395,7 +408,7 @@ fn crimson(doc: Doc, old: bool) -> Profile {
 }
 
 /// The Documents folder, wherever the user or OneDrive moved it.
-fn documents() -> PathBuf {
+pub fn documents() -> PathBuf {
     win::reg_string(false, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Personal").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Documents"))
 }
 fn env(k: &str) -> PathBuf { PathBuf::from(std::env::var_os(k).unwrap_or_default()) }
@@ -592,6 +605,31 @@ impl Profile {
         l.sort_by_key(|l| match l.kind { Kind::Light => 0, Kind::Shadows => 1, Kind::Distance => 2, Kind::Upscale => 3, Kind::Rays => 4, Kind::Textures => 5, _ => 6 });
         preset.map(|p| ("Preset".to_string(), p.to_string())).into_iter().chain(l.into_iter().map(|l| (l.name.clone(), l.steps[l.at].label.clone()))).collect()
     }
+    /// Id, name and value of every setting the file really tells.
+    pub fn values(&self) -> Vec<(String, String, String)> {
+        let names = self.reading();
+        let mut v: Vec<_> = self.ladders.iter().filter(|l| l.sure).map(|l| (l.id.clone(), l.name.clone(), l.steps[l.at].label.clone())).collect();
+        v.sort_by_key(|x| names.iter().position(|n| n.0 == x.1).unwrap_or(99));
+        v
+    }
+    /// Every value in the parts of the file that hold graphics settings: some have no steps while they are off.
+    /// What belongs to the screen, and not to the quality, is left out.
+    pub fn raw(&self) -> Vec<(String, String, String)> {
+        const SCREEN: &[&str] = &["resolutionsize", "resolutionx", "resolutiony", "screen", "window", "position", "monitor", "display", "adapter", "outputindex", "refresh", "version", "last", "hdr", "framerate", "fps", "vsync", "volume", "audio", "benchmark", "width", "height", "gamma", "brightness"];
+        let mut groups: Vec<&String> = self.ladders.iter().flat_map(|l| l.steps[l.at].set.iter().map(|s| &s.0)).filter(|g| !g.starts_with('@')).collect();
+        groups.sort();
+        groups.dedup();
+        groups.into_iter().flat_map(|g| self.doc.pairs(g).into_iter().map(move |(k, v)| (g.clone(), k, v))).filter(|x| { let k = x.1.to_lowercase(); !SCREEN.iter().any(|s| k.contains(s)) }).collect()
+    }
+    /// The places in the file Vanta relies on. What the game leaves out now and then does not count.
+    pub fn keys(&self) -> Vec<(String, String, String)> {
+        self.ladders.iter().filter(|l| l.id != RECONSTRUCTION && !l.id.ends_with("LevelSelect")).flat_map(|l| l.steps[l.at].set.iter().map(|s| (s.0.clone(), s.1.clone(), l.name.clone()))).filter(|k| self.doc.get(&k.0, &k.1).is_some()).collect()
+    }
+    /// The form of the file, where it says so itself. Crimson Desert counts its versions.
+    pub fn form(&self) -> String {
+        let v = self.doc.text.split_once("ReflectObjectXMLDataVersion=\"").and_then(|x| x.1.split_once('"')).map(|x| x.0);
+        v.map_or(String::new(), |v| format!("{v} {}", self.doc.preset().is_some() || self.doc.text.contains("<EngineOptionGraphics ")))
+    }
     /// Where each setting stands, to notice later that the game has saved something else.
     pub fn places(&self) -> Vec<(String, usize)> { self.ladders.iter().map(|l| (l.id.clone(), l.at)).collect() }
     /// Settings that now stand higher than when the list was made, and not because the list asked for it.
@@ -728,6 +766,19 @@ pub fn guide(s: &Shot, target: f32, dlss: bool) -> Vec<Tip> {
         Need::Card(n) if n < 0.9 => vec![tip(up, if n < 0.75 { "Off, or DLAA" } else { "Quality" }, "There is speed to spare for a sharper picture"), tip("Textures", "Highest that fits your video memory", "Costs almost no speed"), tip("Shadows", "One step higher", "There is speed to spare"), tip("Reflections and lighting", "One step higher", "There is speed to spare")],
         _ => vec![],
     }
+}
+
+#[cfg(test)]
+pub fn sample_of(d: Doc) -> Profile { gta(d) }
+/// A small settings file for tests, with or without its effects line.
+#[cfg(test)]
+pub fn sample_profile(level: &str, effects: bool) -> Profile {
+    let n = LEVELS.iter().position(|l| *l == level).unwrap();
+    let fx = if effects { format!("<ParticleQuality value=\"{}\" />", n.min(2)) } else { String::new() };
+    let text = format!("<Settings><graphics><ShadowQuality value=\"{n}\" /><ReflectionQuality value=\"{n}\" /><GrassQuality value=\"{n}\" /><WaterQuality value=\"{}\" />{fx}</graphics></Settings>", n.min(2));
+    let mut d = Doc { path: PathBuf::from("sample.xml"), text, coding: Coding::Utf8, xml: true };
+    d.path = PathBuf::from("sample.xml");
+    gta(d)
 }
 
 #[cfg(test)]

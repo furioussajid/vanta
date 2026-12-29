@@ -1,5 +1,5 @@
 //! Tuning a game from start to end: measure, plan, close and change, start again, measure again.
-use crate::{assistant, config::AntiCheat, core::{Core, encode, spawn_self}, history, library::{self, Game, same_game}, sensors, state::Live, tune::{self, RECONSTRUCTION, Change, Edit, Kind, Ladder, Need, Profile, Record, Shot, Tip}, win};
+use crate::{assistant, config::AntiCheat, core::{Core, encode, spawn_self}, history, known, library::{self, Game, same_game}, sensors, state::Live, tune::{self, RECONSTRUCTION, Change, Edit, Kind, Ladder, Need, Profile, Record, Shot, Tip}, win};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, sync::{Arc, atomic::Ordering::Relaxed}, thread, time::{Duration, Instant}};
@@ -62,7 +62,8 @@ struct Asked { id: String, kind: Kind, to: usize, down: bool, written: bool }
 pub enum Restart { /// Write the listed changes.
     Apply, /// Put the settings from before tuning back.
     Back, /// Nothing. The user changed the menu, and some games use that only after a restart.
-    Plain }
+    Plain, /// Write a saved setup. Nothing is measured after it.
+    Setup }
 
 pub const SECS: f32 = 45.0;
 
@@ -107,9 +108,11 @@ impl Core {
         self.tuning_set(|t| { t.before = Some(shot); t.stage = Stage::Think; });
         let exe = win::process_path(pid).unwrap_or(g.exe.clone());
         let old = self.job.lock().unwrap().clone().filter(|j| j.game.id == g.id);
+        // What earlier days have shown about this game.
+        let known_scale = known::scale(&g.id).unwrap_or(1.0);
         // What the user has raised again since the last list is judged anew.
         let up = old.as_ref().and_then(|j| Some(self.own_profile(j)?.raised(&j.places, &[]))).unwrap_or_default();
-        let (scale, lowered, mut skip) = old.map_or((1.0, vec![], vec![]), |j| (j.scale, j.lowered, j.skip));
+        let (scale, lowered, mut skip) = old.map_or((known_scale, vec![], vec![]), |j| (j.scale, j.lowered, j.skip));
         skip.retain(|s| !up.contains(s));
         let job = Job { hz: win::screen_hz(pid), dlss: sensors::card().0.contains("RTX"), game: g, exe, scale, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), again: false, lowered, skip, places: vec![], saved: 0 };
         *self.job.lock().unwrap() = Some(job.clone());
@@ -117,10 +120,50 @@ impl Core {
     }
 
     /// The settings Vanta may write for this game, or none when it should only advise.
-    fn own_profile(&self, j: &Job) -> Option<Profile> {
+    fn own_profile(&self, j: &Job) -> Option<Profile> { self.settings_of(&j.game, &j.exe) }
+    pub(crate) fn settings_of(&self, g: &Game, exe: &str) -> Option<Profile> {
         if self.config().anti_cheat == AntiCheat::On { return None; }
-        let p = tune::profile(&j.exe, j.dlss)?;
-        (p.safe || !tune::protected(&j.game)).then_some(p)
+        let p = tune::profile(exe, sensors::card().0.contains("RTX"))?;
+        (p.safe || !tune::protected(g)).then_some(p)
+    }
+
+    /// Saves what the game's file says now under a name.
+    pub fn setup_save(&self, id: &str, name: &str) -> Result<(), String> {
+        let g = self.game(id)?;
+        let p = self.setup_file(&g)?.1;
+        // The FPS belong to it only when they were measured with these settings.
+        let shot = { let l = self.live.read().unwrap(); let t = &l.tune; if t.game_id == id && !t.moved && !t.worse && t.stage == Stage::Done { t.after.or(t.before) } else { None } };
+        known::save(id, name, &p, shot)?;
+        self.notify(format!("Setup saved for {}", g.name));
+        Ok(())
+    }
+    fn setup_file(&self, g: &Game) -> Result<(String, Profile), String> {
+        let exe = self.running(g).and_then(win::process_path).or_else(|| known::get(&g.id).map(|k| k.exe).filter(|e| Path::new(e).is_file())).unwrap_or(g.exe.clone());
+        let p = self.settings_of(g, &exe).ok_or("Vanta does not know this game's settings file, or may not change it.")?;
+        let c = known::state(&g.id, &p);
+        if let Some(s) = c.text().filter(|_| c.stop) { return Err(s); }
+        Ok((exe, p))
+    }
+    /// Brings a saved setup into the game's file. An open game is closed for it and started again.
+    pub fn setup_use(self: &Arc<Self>, id: &str, name: &str) -> Result<(), String> {
+        if self.stage().busy() { return Err("Wait until tuning is done.".into()); }
+        let g = self.game(id)?;
+        let s = known::setups(id).into_iter().find(|s| s.name == name).ok_or("This setup is no longer there.")?;
+        let (exe, p) = self.setup_file(&g)?;
+        let open = self.running(&g).is_some();
+        let changes = s.changes(&p);
+        if changes.is_empty() { self.notify(format!("{name} is already set")); return Ok(()); }
+        let shot = s.shot.unwrap_or_default();
+        let j = Job { hz: 0.0, dlss: false, game: g.clone(), exe, scale: 1.0, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), again: false, lowered: vec![], skip: vec![], places: p.places(), saved: 0 };
+        if !open {
+            self.write_changes(&j, changes, false, 0.0)?;
+            self.tuning_set(|t| t.rev += 1);
+            self.notify(format!("{name} is set. {} uses it at the next start.", g.name));
+            return Ok(());
+        }
+        *self.job.lock().unwrap() = Some(j);
+        self.tuning_set(|t| *t = Tuning { stage: Stage::Plan, auto: true, game_id: g.id.clone(), game: g.name.clone(), changes, rev: t.rev, ..Default::default() });
+        self.tune_restart(Restart::Setup)
     }
 
     fn plan(&self, j: &Job, ai: Option<Advice>) {
@@ -156,15 +199,17 @@ impl Core {
             }
         } else if ai.is_none() { tips = tune::guide(&j.last, target, j.dlss); }
         if let Some(a) = ai { let known = p.as_ref().map_or(&[][..], |p| &p.ladders); tips.extend(a.menu.into_iter().filter(|m| !repeats(&m.name, known))); sources = a.sources; }
-        let auto = changes.iter().any(|c| !c.edits.is_empty());
+        let check = p.as_ref().map(|p| known::check(&j.game.id, &j.exe, p).0).unwrap_or_default();
+        let auto = changes.iter().any(|c| !c.edits.is_empty()) && !check.stop;
         let nothing = changes.is_empty() && tips.is_empty();
         if let Some(x) = self.job.lock().unwrap().as_mut() { (x.gain, x.asked, x.file, x.again) = (gain, asked, file, false); (x.places, x.saved) = (places, saved); }
         tune::diary(&format!("{}: {:.0} FPS, 1% low {:.0}, goal {target:.0}. File saved {}: {}. List: {}", j.game.name, j.last.fps, j.last.low1, history::stamp_text(saved), tune::read_text(&read, 99), changes.iter().map(|c| format!("{} {} to {}", c.name, c.from, c.to)).collect::<Vec<_>>().join(", ")));
         let note = if nothing { ending(&j.last, target, p.as_ref().is_some_and(|p| p.title == "Crimson Desert")) }
-            else if auto { String::new() }
+            else if auto || check.stop { String::new() }
             else if p.is_some() { "The settings file already fits. What is left is in the game's own menu.".into() }
             else if tune::protected(&j.game) || cfg.anti_cheat == AntiCheat::On { "This game has anti-cheat, so Vanta does not touch its files. Set these in the game's menu.".into() }
             else { "Vanta does not know this game's settings file, so it changes nothing itself. Set these in the game's menu.".to_string() };
+        let note = match check.text() { Some(s) => format!("{s} {note}").trim().to_string(), None => note };
         let note = if !tips.is_empty() && matches!(tune::need(&j.last, target), Need::Card(n) | Need::Processor(n) if n > 1.03) { format!("{note} Vanta cannot see what the menu is set to now. Leave anything that is already lower.").trim().to_string() } else { note };
         self.tuning_set(|t| {
             if nothing && t.after.is_none() { t.after = t.before; }
@@ -244,7 +289,7 @@ impl Core {
             let l = self.live.read().unwrap();
             let t = &l.tune;
             match how {
-                Restart::Apply if t.stage != Stage::Plan || !t.auto => return Err("There are no changes to make.".into()),
+                Restart::Apply | Restart::Setup if t.stage != Stage::Plan || !t.auto => return Err("There are no changes to make.".into()),
                 Restart::Back if t.stage.busy() || !tune::records().contains_key(&t.game_id) => return Err("There is nothing to put back.".into()),
                 Restart::Plain if t.stage != Stage::Plan => return Err("Measure the game first.".into()),
                 _ => {}
@@ -253,7 +298,7 @@ impl Core {
         };
         let j = self.job.lock().unwrap().clone().ok_or("Measure the game first.")?;
         // What made the game slower is not suggested again.
-        tune::diary(&format!("{}: restart, {}", j.game.name, match how { Restart::Apply => "Vanta sets the list", Restart::Back => "old settings back", Restart::Plain => "nothing changed" }));
+        tune::diary(&format!("{}: restart, {}", j.game.name, match how { Restart::Apply => "Vanta sets the list", Restart::Back => "old settings back", Restart::Plain => "nothing changed", Restart::Setup => "a saved setup" }));
         if how == Restart::Back { self.not_again(); } else if how == Restart::Apply { self.noted(true); }
         self.tuning_set(|t| { t.stage = Stage::Closing; t.note.clear(); });
         let running = || win::processes().into_iter().filter(|p| j.exe.to_lowercase().ends_with(&p.exe.to_lowercase()) && win::process_path(p.pid).is_some_and(|x| x.eq_ignore_ascii_case(&j.exe))).map(|p| p.pid).collect::<std::collections::HashSet<_>>();
@@ -270,22 +315,9 @@ impl Core {
         if self.stage() != Stage::Closing { return Ok(()); }
         let (mut count, mut other) = (0, false);
         let done = (|| {
-            match how { Restart::Plain => return Ok(()), Restart::Back => return tune::undo(&j.game.id).map(|_| ()), Restart::Apply => {} }
-            let p = self.own_profile(&j).ok_or("The game's settings file could not be read.")?;
-            let extra = p.extra();
-            // Settings without a line in the file can only be set in the menu.
-            let changes: Vec<Change> = p.fresh(changes.into_iter().filter(|c| !c.edits.is_empty()).collect());
-            other = !p.raised(&j.places, &wanted(&j)).is_empty();
-            let edits: Vec<Edit> = changes.iter().flat_map(|c| c.edits.clone()).chain(extra.iter().cloned()).collect();
-            let old = tune::records().remove(&j.game.id);
-            let mut r = old.clone().unwrap_or(Record { before: j.first, ..Default::default() });
-            r.changes = tune::join(r.changes, changes);
-            for e in extra { if !r.extra.iter().any(|x| x.key == e.key) { r.extra.push(e); } }
-            (r.when, r.game, r.file, r.ai, r.target, r.after) = (history::now(), j.game.name.clone(), p.doc.path.to_string_lossy().into(), ai, target, None);
-            // Noted first: whatever happens to the file, the old values are known.
-            tune::keep(&j.game.id, Some(r))?;
-            count = edits.iter().filter(|e| !e.key.starts_with('<')).count();
-            tune::write(&j.game.id, &p.doc.path, &edits).inspect_err(|_| { let _ = tune::keep(&j.game.id, old); })
+            match how { Restart::Plain => return Ok(()), Restart::Back => return tune::undo(&j.game.id).map(|_| ()), _ => {} }
+            (count, other) = self.write_changes(&j, changes, ai, target)?;
+            Ok(())
         })();
         if let Err(e) = done { self.tuning_failed(e); return Ok(()); }
         self.tuning_set(|t| {
@@ -312,9 +344,9 @@ impl Core {
             self.tuning_set(|t| t.note = format!("{} {s}", t.note).trim().to_string());
             self.notify(s.to_string());
         }
-        if how == Restart::Back {
+        if matches!(how, Restart::Back | Restart::Setup) {
             self.tuning_set(|t| *t = Tuning { rev: t.rev, ..Default::default() });
-            self.notify("Your old settings are back".to_string());
+            self.notify(if how == Restart::Back { "Your old settings are back" } else { "The setup is set" }.to_string());
             return Ok(());
         }
         if self.stage() == Stage::Starting { self.tuning_set(|t| t.stage = Stage::Again); }
@@ -322,6 +354,26 @@ impl Core {
         thread::sleep(Duration::from_secs(if wait > 0 { 25 } else { 0 }));
         if self.stage() == Stage::Again { let k = self.config().key_tune; self.say_on_screen(if k.is_empty() { "Go back to the same place, then measure again in Vanta".to_string() } else { format!("Go back to the same place, then press {k}") }, true); }
         Ok(())
+    }
+    /// Writes changes to the game's file and notes how to undo them. Returns how many values were written,
+    /// and whether the file held higher settings than the list was made from.
+    fn write_changes(&self, j: &Job, changes: Vec<Change>, ai: bool, target: f32) -> Result<(usize, bool), String> {
+        let p = self.own_profile(j).ok_or("The game's settings file could not be read.")?;
+        let extra = p.extra();
+        // Settings without a line in the file can only be set in the menu.
+        let changes: Vec<Change> = p.fresh(changes.into_iter().filter(|c| !c.edits.is_empty()).collect());
+        let other = !p.raised(&j.places, &wanted(j)).is_empty();
+        let edits: Vec<Edit> = changes.iter().flat_map(|c| c.edits.clone()).chain(extra.iter().cloned()).collect();
+        let old = tune::records().remove(&j.game.id);
+        let mut r = old.clone().unwrap_or(Record { before: j.first, ..Default::default() });
+        r.changes = tune::join(r.changes, changes);
+        for e in extra { if !r.extra.iter().any(|x| x.key == e.key) { r.extra.push(e); } }
+        (r.when, r.game, r.file, r.ai, r.target, r.after) = (history::now(), j.game.name.clone(), p.doc.path.to_string_lossy().into(), ai, target, None);
+        // Noted first: whatever happens to the file, the old values are known.
+        tune::keep(&j.game.id, Some(r))?;
+        let count = edits.iter().filter(|e| !e.key.starts_with('<')).count();
+        tune::write(&j.game.id, &p.doc.path, &edits).inspect_err(|_| { let _ = tune::keep(&j.game.id, old); })?;
+        Ok((count, other))
     }
     fn by_galaxy(&self, g: &Game) -> bool {
         self.config().starts.get(&g.id).is_some_and(|s| s.by == crate::config::StartBy::Launcher && s.launcher == "Launcher:goggalaxy")
@@ -401,6 +453,7 @@ impl Core {
         let (auto, changes, ai) = { let l = self.live.read().unwrap(); (l.tune.auto, l.tune.changes.clone(), l.tune.ai) };
         // What the user set by hand and the game has saved can be undone like Vanta's own changes.
         let real_ones: Vec<Change> = changes.into_iter().filter(|c| c.from != c.to && !c.edits.is_empty()).collect();
+        let real_ones_all = real_ones.clone();
         let by_hand = !auto && !j.again && !real_ones.is_empty();
         let seen: Vec<Change> = if by_hand { tune::held(Path::new(&j.file), &real_ones).into_iter().zip(real_ones).filter(|x| x.0).map(|x| x.1).collect() } else { vec![] };
         if !seen.is_empty() {
@@ -411,7 +464,13 @@ impl Core {
             self.tuning_set(|t| t.rev += 1);
         }
         if j.last.fps < target * 0.97 && real < -0.04 { return self.slower(&j, shot); }
-        if planned.abs() > 0.05 { j.scale = (j.scale * (real / planned)).clamp(0.5, 2.0); }
+        // Only a list that was really set says something about the estimate.
+        let set = auto || !real_ones_all.is_empty() && seen.len() == real_ones_all.len();
+        if planned.abs() > 0.05 && set {
+            j.scale = (j.scale * (real / planned).clamp(0.6, 1.5)).clamp(0.3, 2.0);
+            known::learn(&j.game.id, j.scale);
+            tune::diary(&format!("{}: brought {:+.0}%, expected {:+.0}%", j.game.name, (real.exp() - 1.0) * 100.0, (planned.exp() - 1.0) * 100.0));
+        }
         j.last = shot;
         // Not slower after all, and still set: then it was only a heavier place.
         if j.again && let Some(p) = self.own_profile(&j) { let kept: Vec<String> = j.asked.iter().filter(|a| p.ladders.iter().any(|l| l.id == a.id && l.sure && l.at == a.to)).map(|a| a.id.clone()).collect(); j.skip.retain(|s| !kept.contains(s)); }
@@ -643,7 +702,7 @@ pub fn rehearse(core: &Arc<Core>, shot: Shot, id: &str, exe: &str, ai: bool) -> 
     if core.stage() == Stage::Again { core.compare(shot); return Ok(()); }
     let g = core.games.read().unwrap().iter().find(|g| g.id == id).cloned().ok_or("Game not found.")?;
     core.tuning_set(|t| *t = Tuning { stage: Stage::Think, game_id: g.id.clone(), game: g.name.clone(), ai, before: Some(shot), rev: t.rev, ..Default::default() });
-    let j = Job { game: g, exe: exe.into(), hz: 74.0, dlss: true, scale: 1.0, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), again: false, lowered: vec![], skip: vec![], places: vec![], saved: 0 };
+    let j = Job { exe: exe.into(), hz: 74.0, dlss: true, scale: known::scale(&g.id).unwrap_or(1.0), game: g, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), again: false, lowered: vec![], skip: vec![], places: vec![], saved: 0 };
     *core.job.lock().unwrap() = Some(j.clone());
     if ai { core.plan_with_ai(j) } else { core.plan(&j, None) }
     Ok(())

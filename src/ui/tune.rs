@@ -174,7 +174,7 @@ impl App {
             ui.horizontal(|ui| {
                 cell(ui, 260.0, RichText::new(&r.game).font(bold(17.0)));
                 cell(ui, 110.0, RichText::new(day_text(r.when)).color(t.dim));
-                cell(ui, 170.0, r.after.map_or(format!("{:.0} FPS before", r.before.fps), |a| format!("{:.0} to {:.0} FPS", r.before.fps, a.fps)));
+                cell(ui, 170.0, if r.before.fps <= 0.0 { "Saved setup".into() } else { r.after.map_or(format!("{:.0} FPS before", r.before.fps), |a| format!("{:.0} to {:.0} FPS", r.before.fps, a.fps)) });
                 cell(ui, 110.0, RichText::new(format!("{} changes", r.changes.len())).color(t.dim)).on_hover_text(r.changes.iter().map(|c| format!("{}: {} to {}", c.name, c.from, c.to)).collect::<Vec<_>>().join("\n"));
                 if ui.button("Undo").on_hover_text("Puts the old settings back. Close the game first.").clicked() { self.cmd(Cmd::TuneUndo { id: id.clone() }); }
             });

@@ -34,6 +34,9 @@ pub struct Report {
     pub bottleneck: String,
     pub advice: Vec<String>,
     pub series: Vec<Sample>,
+    /// Stutters and drops with what happened at that moment.
+    #[serde(default)]
+    pub drops: Vec<crate::hitch::Drop>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -101,6 +104,7 @@ impl Session {
             if r.series.len() >= 600 { let mut i = 0; r.series.retain(|_| { i += 1; i % 2 == 0 }); self.every *= 2; }
         }
     }
+    pub fn drop(&mut self, d: crate::hitch::Drop) { if self.report.drops.len() < 200 { self.report.drops.push(d); } }
     pub fn finish(self) -> Report {
         let mut r = self.report;
         r.benchmark = self.benchmark;

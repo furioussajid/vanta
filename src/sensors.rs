@@ -24,7 +24,7 @@ pub struct Hw {
 }
 
 #[link(name = "ntdll")]
-unsafe extern "system" { fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32; }
+unsafe extern "system" { pub fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32; }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CoreTimes { idle: i64, kernel: i64, user: i64, dpc: i64, interrupt: i64, count: u32 }
 
@@ -81,6 +81,14 @@ pub fn card() -> (String, f32) {
         win::reg_subkeys(KEY).into_iter().filter_map(|s| { let k = format!(r"{KEY}\{s}"); Some((win::reg_string(true, &k, "DriverDesc")?, win::reg_qword(&k, "HardwareInformation.qwMemorySize").map_or(0.0, gb))) })
             .max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_default()
     }).clone()
+}
+/// The graphics driver's version. NVIDIA's own number is the end of the one Windows knows: 32.0.15.6094 is 560.94.
+pub fn driver() -> String {
+    const KEY: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let name = card().0;
+    let v = win::reg_subkeys(KEY).into_iter().map(|s| format!(r"{KEY}\{s}")).find(|k| win::reg_string(true, k, "DriverDesc").as_ref() == Some(&name)).and_then(|k| win::reg_string(true, &k, "DriverVersion")).unwrap_or_default();
+    let d: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+    if name.contains("NVIDIA") && d.len() >= 7 { let e = &d[d.len() - 5..]; format!("{}.{}", &e[..3], &e[3..]) } else { v }
 }
 pub fn processor() -> String { win::reg_string(true, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString").unwrap_or_default().trim().into() }
 

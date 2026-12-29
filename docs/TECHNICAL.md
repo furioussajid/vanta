@@ -64,6 +64,13 @@ The window does not use OpenGL or any other graphics card drawing, because those
 - `src/ui/storage.rs` adds up the files in each game's folder in the background and remembers the result for six hours in `sizes.json`. Uninstall never deletes files itself: it opens Steam's own dialog, or the uninstaller that Windows lists for exactly that folder, or shows the folder if there is none.
 - In hidden tests, `<VANTA_SNAP>.pad` holds the pressed buttons as a number, `<VANTA_SNAP>.buzz` lists the vibrations, and `VANTA_UPDATE` is the port of a stand-in for GitHub.
 
+## History, stutters, setups and saves
+
+- `src/trend.rs` adds a line to `fps.json` after every session of a minute or more, with the driver version and a mark of the game's program file. Differences between two sessions become marks in the graph.
+- `src/hitch.rs` watches frames while the game is in front. A frame counts as a stutter when it takes more than 25 ms and 2.5 times the usual. Once a second it asks Windows what each program used, and names the most likely cause. It is a likely cause, not a proof.
+- `src/known.rs` keeps `known.json` (the measured share of the expected gain per game, and which settings the file had) and `setups.json`. After a game update, missing settings are reported. If the file has another form or lost a third of the settings, Vanta no longer writes to it until the file fits again or a new version of Vanta looks at it.
+- `src/saves.rs` finds save folders by known games, by the rules of Unreal, Unity and Steam, and by name. The folder chosen on the game's page comes first. Copies are in `%APPDATA%\Vanta\saves`, up to 300 MB each. Before a copy is put back, the present saves are copied too.
+
 ## Tuning
 
 - `src/tune.rs` holds everything that can be tested without a game: reading and writing settings files, the list of allowed values per setting (a "ladder"), the choice of settings, records and undo.

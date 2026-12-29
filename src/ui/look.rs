@@ -29,7 +29,8 @@ impl Skin {
             v.text_options.subpixel_binning = false;
             v.text_options.color_transfer_function = epaint::FontColorTransferFunction::Gamma(0.8);
             v.panel_fill = Color32::TRANSPARENT;
-            v.window_fill = if self.kind == ThemeKind::Glass { Color32::from_rgb(52, 62, 92) } else { self.card };
+            // Solid: what lies under a menu or a hint must not show through its words.
+            v.window_fill = if self.kind == ThemeKind::Glass { Color32::from_rgb(52, 62, 92) } else { self.bg.blend(self.card) };
             v.window_stroke = Stroke::new(1.0, self.line);
             v.extreme_bg_color = if self.kind == ThemeKind::Glass { Color32::from_black_alpha(60) } else { self.bg };
             v.selection.bg_fill = self.accent.gamma_multiply(0.45);

@@ -603,6 +603,7 @@ impl App {
             });
         });
         t.card(ui, |ui| { ui.horizontal(|ui| { t.title(ui, "What holds it back:"); ui.label(RichText::new(&r.bottleneck).font(bold(16.0)).color(t.accent)); }); for a in &r.advice { ui.label(a); } });
+        if r.fps > 0.0 && !r.benchmark { t.card(ui, |ui| { t.title(ui, "Stutters"); super::more::stutters(ui, t, &r.drops, r.secs, ""); }); }
         if r.series.len() > 1 {
             t.card(ui, |ui| { t.title(ui, "FPS"); chart(ui, t, 150.0, "", &[Line { name: "", col: t.accent, pts: r.series.iter().map(|s| (s.fps > 0.0).then_some(s.fps)).collect() }]); });
             let two = |f: fn(&crate::analysis::Sample) -> (Option<f32>, Option<f32>)| [Line { name: "CPU", col: t.accent, pts: r.series.iter().map(|s| f(s).0).collect() }, Line { name: "GPU", col: WARM, pts: r.series.iter().map(|s| f(s).1).collect() }];
@@ -967,6 +968,12 @@ impl App {
             t.dim(ui, format!("{} games, {} added by you.", d.games.len(), self.cfg.manual_games.len()));
             ui.horizontal(|ui| { if ui.button("Find new games").clicked() { self.launchers = crate::library::launchers(); self.cmd(Cmd::Rescan); } if ui.button("Open Games").clicked() { self.page = Page::Library; } });
         });
+        let mut h = false;
+        t.section(ui, "Save backups", "Copies of your saved games.", |ui| {
+            h |= toggle(ui, t, &mut self.cfg.save_backup, "Copy saves when a game closes", "Only on this PC. Each game's page shows its copies and puts them back.");
+            if self.cfg.save_backup { ui.horizontal(|ui| { cell(ui, 130.0, "Copies per game"); h |= ui.add(Slider::new(&mut self.cfg.save_copies, 1..=20)).changed(); }); }
+        });
+        self.changed(h);
         t.section(ui, "Epic Games", "Play time of your Epic games.", |ui| self.epic_account(ui, t));
         t.section(ui, "Steam prices", "Shown on the page of a game.", |ui| {
             ui.horizontal(|ui| {

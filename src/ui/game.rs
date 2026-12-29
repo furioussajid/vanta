@@ -89,6 +89,7 @@ impl App {
             t.dim(ui, "From Wikipedia.");
         }
         self.sessions(ui, t, d, g);
+        if here { ui.add_space(14.0); self.more_about(ui, t, d, g); }
     }
 
     /// Galaxy's own record fills in at once and stays, so nothing jumps when the web answers.
@@ -122,9 +123,28 @@ impl App {
                 if t.primary(ui, "Add its program file").on_hover_text("If it is installed on this PC, choose its program to play it from here").clicked() { self.choose_file(ui.ctx(), PickFor::Past); }
                 if ui.button("Change artwork").clicked() { self.picker = Some(Picker::new(ui.ctx(), g, Kind::Cover)); }
             }
-            if here { self.uninstall_button(ui, g); }
-            if ui.button(if here { "Remove from Vanta" } else { "Remove" }).on_hover_text(if here { "Takes it off the Games page. It stays installed." } else { "Hides it here. Its history stays." }).clicked() { self.remove_game(g); }
+            if self.ask_delete.as_ref() == Some(&g.id) { self.uninstall_button(ui, g); } else { self.more_menu(ui, t, g, here); }
         }));
+    }
+
+    /// What is rarely needed waits behind three dots.
+    fn more_menu(&mut self, ui: &mut Ui, t: &Skin, g: &Game, here: bool) {
+        let b = ui.add(Button::new("").min_size(vec2(40.0, 0.0))).on_hover_text("More");
+        b.widget_info(|| WidgetInfo::labeled(Role::Button, true, "More"));
+        for i in -1..=1 { ui.painter().circle_filled(b.rect.center() + vec2(i as f32 * 7.0, 0.0), 2.0, t.text); }
+        let (mut folder, mut gone, mut off) = (false, false, false);
+        Popup::menu(&b).show(|ui| {
+            ui.set_min_width(190.0);
+            if here {
+                folder = ui.button("Open folder").clicked();
+                off = ui.button("Hide from Games").on_hover_text("It stays installed. Removed games brings it back.").clicked();
+                ui.separator();
+                gone = ui.button(RichText::new("Uninstall").color(HOT)).on_hover_text(if g.store == "Steam" { "Steam asks first" } else { "Asks first, then starts the game's own uninstaller" }).clicked();
+            } else { off = ui.button("Hide from this list").on_hover_text("Its history stays.").clicked(); }
+        });
+        if folder { self.open_folder(g); }
+        if gone { self.uninstall(g); }
+        if off { self.remove_game(g); }
     }
 
     fn numbers_row(&mut self, ui: &mut Ui, t: &Skin, d: &Data, g: &Game, i: &Info) {
@@ -137,7 +157,7 @@ impl App {
             if i.average > 0 { stat(ui, t, "Average player", length_text(i.average), t.text); }
             if i.score > 0 { stat(ui, t, if i.metacritic { "Metacritic" } else { "Critics" }, i.score.to_string(), score_color(i.score)); }
             if i.liked > 0 { stat(ui, t, "Players who like it", format!("{}%", i.liked), score_color(i.liked)); }
-            if g.store != "Past" && let Some(b) = self.sizes.of(&g.id) { stat(ui, t, &match super::storage::drive(g) { d if d.is_empty() => "On this PC".to_string(), d => format!("On this PC, drive {d}") }, super::storage::size_text(b), t.text); }
+            if g.store != "Past" && let Some(b) = self.sizes.of(&g.id) { stat(ui, t, &match super::storage::drive(g) { d if d.is_empty() => "Installed".to_string(), d => format!("Installed on {d}") }, super::storage::size_text(b), t.text); }
             let h = self.shelf.history().clone();
             if let Some(r) = h.sessions(g).iter().find_map(|p| report(d, p)).filter(|r| r.fps > 0.0) { stat(ui, t, "FPS last time", format!("{:.0}", r.fps), t.text); }
         });

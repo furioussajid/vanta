@@ -1,5 +1,5 @@
 //! The always-running part: detects games, samples sensors, runs commands.
-use crate::{analysis::{self, Limit, Session}, config::{self, Config}, frames::{FrameSource, Recent}, gaming::{self, Snapshot}, helper::{self, Link}, history::{self, Played}, library::{self, Game}, network, replay::{self, Recorder}, sensors::Sensors, state::Live, win};
+use crate::{analysis::{self, Limit, Session}, config::{self, Config}, frames::{FrameSource, Recent}, gaming::{self, Snapshot}, helper::{self, Link}, history::{self, Played}, hitch, library::{self, Game}, network, replay::{self, Recorder}, saves, sensors::Sensors, state::Live, trend, tune, win};
 use serde::{Deserialize, Serialize};
 use std::{sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed}}, thread, time::{Duration, Instant}};
 use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::{PostThreadMessageW, WM_APP}};
@@ -10,6 +10,8 @@ pub enum Cmd {
     Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit, Sync, UpdateCheck, Update,
     FlushDns, ReconnectWifi, Rescan, Setup, SetKey { key: String }, NewPhoneCode, Usb,
     Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneSwap, TuneOld, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
+    /// Graphics setups and save copies of one game.
+    SetupSave { id: String, name: String }, SetupUse { id: String, name: String }, SetupDelete { id: String, name: String }, SavesCopy { id: String }, SavesBack { id: String, stamp: String },
     /// Only in the hidden test mode.
     TuneTry { shot: crate::tune::Shot, id: String, exe: String, ai: bool },
     DeleteReport { id: String }, DeleteClip { path: String },
@@ -170,6 +172,18 @@ impl Core {
             Cmd::TuneUndo { id } => self.tune_undo(&id)?,
             Cmd::TuneChat => self.tune_chat()?,
             Cmd::TuneAnswer { text } => self.tune_answer(&text)?,
+            Cmd::SetupSave { id, name } => self.setup_save(&id, &name)?,
+            Cmd::SetupUse { id, name } => self.setup_use(&id, &name)?,
+            Cmd::SetupDelete { id, name } => crate::known::delete(&id, &name)?,
+            Cmd::SavesCopy { id } => { let g = self.game(&id)?; let new = self.copy_saves(&g, "")?; self.notify(if new { "Saves copied" } else { "The newest copy already has these saves" }); }
+            Cmd::SavesBack { id, stamp } => {
+                let g = self.game(&id)?;
+                if self.running(&g).is_some() { return Err("Close the game first. It would write over the saves.".into()); }
+                let cfg = self.config();
+                let to = saves::find(&g, &crate::known::get(&id).map(|k| k.exe).unwrap_or_default(), &cfg).or_else(|| cfg.save_dirs.get(&id).map(Into::into)).ok_or("The save folder was not found. Choose it first.")?;
+                saves::put_back(&id, &to, &stamp, cfg.save_copies as usize)?;
+                self.notify("Saves put back. What was there before is in the newest copy.");
+            }
             Cmd::TuneTry { shot, id, exe, ai } => crate::tuner::rehearse(self, shot, &id, &exe, ai)?,
             Cmd::Overlay => { self.overlay_on.fetch_xor(true, Relaxed); self.post(MSG_FLASH); }
             Cmd::Preview => self.preview.store(self.now() + 12, Relaxed),
@@ -350,6 +364,7 @@ impl Core {
             // A leftover file means the last session ended badly.
             if let Some(s) = gaming::pending() { let log = { let k = c.config(); gaming::leave(s, k.reopen.then_some(k.reopen_as)) }; c.live.write().unwrap().log = log; c.notify("Restored your PC after an unexpected exit"); }
             history::begin(&c.games.read().unwrap());
+            trend::begin(&c.games.read().unwrap());
             c.monitor();
         });
         let c = self.clone();
@@ -382,7 +397,7 @@ impl Core {
     }
 
     fn monitor(self: &Arc<Self>) {
-        struct Playing { pid: u32, game: Game, session: Session, gone: Option<Instant>, log: Played, noted: f32, galaxy: Option<(String, u32)> }
+        struct Playing { pid: u32, exe: String, watch: hitch::Watch, game: Game, session: Session, gone: Option<Instant>, log: Played, noted: f32, galaxy: Option<(String, u32)> }
         let (mut sensors, mut src, mut recent) = (Sensors::new(), FrameSource::default(), Recent::default());
         let (mut play, mut bench): (Option<Playing>, Option<Session>) = (None, None);
         // Measuring for tuning, and how long the game has been in front without a frame.
@@ -415,7 +430,7 @@ impl Core {
                 if let Some(g) = found {
                     match &mut play {
                         // A launcher handing over to the real game keeps the session.
-                        Some(p) if p.game.id == g.id => { if p.pid != pid { p.pid = pid; recent = Recent::default(); } p.gone = None; }
+                        Some(p) if p.game.id == g.id => { if p.pid != pid { p.pid = pid; p.exe = win::process_path(pid).unwrap_or(std::mem::take(&mut p.exe)); p.watch = Default::default(); recent = Recent::default(); } p.gone = None; }
                         Some(_) => {}
                         None => {
                             recent = Recent::default();
@@ -423,7 +438,9 @@ impl Core {
                             if cfg.last_game != g.id { let mut c = self.cfg.write().unwrap(); c.last_game = g.id.clone(); let _ = c.save(); }
                             let galaxy = history::galaxy_key(&win::process_path(pid).unwrap_or_default()).or_else(|| history::galaxy_key(&g.exe)).map(|k| { let m = history::galaxy_minutes(&k); (k, m) });
                             let log = Played { id: g.id.clone(), name: g.name.clone(), start: history::now(), ..Default::default() };
-                            play = Some(Playing { pid, session: Session::new(&g.name, false), game: g, gone: None, log, noted: 0.0, galaxy });
+                            let exe = win::process_path(pid).unwrap_or(g.exe.clone());
+                            self.look_at_file(g.clone(), exe.clone());
+                            play = Some(Playing { pid, exe, watch: Default::default(), session: Session::new(&g.name, false), game: g, gone: None, log, noted: 0.0, galaxy });
                             if cfg.auto_detect && held.is_none() && !self.declined.load(Relaxed) { let c = self.clone(); thread::spawn(move || c.enter(true)); }
                         }
                     }
@@ -435,6 +452,7 @@ impl Core {
                 let b = src.poll(&self.link, p.pid);
                 if !b.frames.is_empty() {
                     recent.push(&b.frames);
+                    if p.pid == front { b.frames.iter().for_each(|&f| p.watch.frame(f)); }
                     // A game in the background runs slower, so only play counts for tuning.
                     for s in [Some(&mut p.session), bench.as_mut(), tune.as_mut().filter(|_| p.pid == front)].into_iter().flatten() { b.frames.iter().for_each(|&f| s.frames.add(f)); s.latency(&b.latency); }
                 }
@@ -455,6 +473,8 @@ impl Core {
                     let fps = if play.is_some() { recent.fps() } else { 0.0 };
                     let ping = self.live.read().unwrap().net.ping;
                     if let Some(p) = &mut play { p.session.sample(&hw, fps, ping, dt.as_secs_f32().min(3.0));
+                        let file = p.exe.rsplit('\\').next().unwrap_or_default();
+                        if let Some(d) = p.watch.tick(file, &hw, fps, p.session.t, p.pid == front) { p.session.drop(d); }
                         // Noted now and then, so a crash loses little.
                         if p.session.t - p.noted >= if p.noted == 0.0 { 60.0 } else { 180.0 } { p.noted = p.session.t; p.log.secs = p.session.t as u32; history::note(&p.log); }
                     }
@@ -467,7 +487,7 @@ impl Core {
                     }
                     if bench.as_ref().is_some_and(|b| b.t >= cfg.bench_secs as f32) {
                         self.bench.store(false, Relaxed);
-                        self.finish(bench.take().unwrap());
+                        self.finish(bench.take().unwrap().finish());
                     }
                     let left = match (&mut tune, crate::tuner::measuring(self) && play.is_some()) {
                         (None, true) => { (blind, had) = (0.0, 0); tune = play.as_ref().map(|p| Session::new(&p.game.name, true)); None }
@@ -517,6 +537,7 @@ impl Core {
                         { let mut l = self.live.write().unwrap(); if l.tune.stage.measuring() { l.tune.stage = crate::tuner::Stage::Failed; l.tune.note = "The game closed before the measurement was done.".into(); } }
                         if held.is_none() { self.declined.store(false, Relaxed); }
                         { let mut l = self.live.write().unwrap(); l.game = None; l.fps = 0.0; l.low1 = 0.0; l.latency = None; l.frame_graph.clear(); }
+                        let start = p.log.start;
                         if p.session.t >= 60.0 {
                             let (mut log, galaxy) = (p.log, p.galaxy);
                             log.secs = p.session.t as u32;
@@ -524,7 +545,11 @@ impl Core {
                             // Galaxy writes its own count a moment after the game closes.
                             if let Some((key, before)) = galaxy { thread::spawn(move || { thread::sleep(Duration::from_secs(20)); if history::galaxy_minutes(&key) > before { log.counted = true; history::note(&log); } }); }
                         }
-                        if cfg.save_reports && p.session.t >= 60.0 { self.finish(p.session); }
+                        if p.session.t >= 60.0 {
+                            let r = p.session.finish();
+                            self.after(p.game, p.exe, start, &r);
+                            if cfg.save_reports { self.finish(r); }
+                        }
                     }
                 }
                 if let Ok(mut a) = self.active.try_lock() && let Some(x) = a.as_mut() {
@@ -540,8 +565,46 @@ impl Core {
         }
     }
 
-    fn finish(&self, s: Session) {
-        let r = s.finish();
+    pub(crate) fn game(&self, id: &str) -> Result<Game, String> { self.games.read().unwrap().iter().find(|g| g.id == id).cloned().ok_or_else(|| "This game is not on the Games page.".into()) }
+    /// The process of this game, if it is open.
+    pub(crate) fn running(&self, g: &Game) -> Option<u32> { let one = [g.clone()]; win::processes().iter().map(|p| p.pid).find(|&p| win::process_path(p).is_some_and(|x| library::find(&one, &x).is_some())) }
+    fn copy_saves(&self, g: &Game, exe: &str) -> Result<bool, String> {
+        let cfg = self.config();
+        let exe = if exe.is_empty() { crate::known::get(&g.id).map(|k| k.exe).unwrap_or_default() } else { exe.into() };
+        let from = saves::find(g, &exe, &cfg).ok_or("The save folder was not found. Choose it on the game's page.")?;
+        saves::keep(&g.id, &from, cfg.save_copies as usize)
+    }
+    /// After a game: its FPS goes into the history, its saves are copied.
+    fn after(self: &Arc<Self>, g: Game, exe: String, start: i64, r: &analysis::Report) {
+        trend::add(&g, &exe, start, r);
+        if !self.config().save_backup { return; }
+        let c = self.clone();
+        thread::spawn(move || {
+            // Some games still write for a moment after their window is gone.
+            thread::sleep(Duration::from_secs(5));
+            // Not finding a folder is no reason to interrupt: the game's page says so.
+            let cfg = c.config();
+            if saves::find(&g, &exe, &cfg).is_some() && let Err(e) = c.copy_saves(&g, &exe) {
+                // The same trouble is told once, not after every session.
+                static TOLD: Mutex<Vec<String>> = Mutex::new(vec![]);
+                let mut told = TOLD.lock().unwrap();
+                if told.contains(&g.id) { return; }
+                told.push(g.id.clone());
+                c.notify(format!("{}: {e}", g.name));
+            }
+        });
+    }
+    /// Right after a start: did an update change the settings file?
+    fn look_at_file(self: &Arc<Self>, g: Game, exe: String) {
+        let c = self.clone();
+        thread::spawn(move || if let Some(p) = c.settings_of(&g, &exe) {
+            let (k, news) = crate::known::check(&g.id, &exe, &p);
+            if k.updated { tune::diary(&format!("{}: updated. {}", g.name, k.text().unwrap_or("The settings file still fits.".into()))); }
+            if news && let Some(s) = k.text() { c.say_on_screen(if k.stop { "Game updated: Vanta does not know its settings file any more" } else { "Game updated: some settings are gone from its file" }, false); c.notify(format!("{}: {s}", g.name)); }
+        });
+    }
+
+    fn finish(&self, r: analysis::Report) {
         match analysis::save_report(&r) {
             Ok(()) => { self.live.write().unwrap().reports_rev += 1; self.notify(format!("{} report ready: {:.0} FPS average", r.game, r.fps)); }
             Err(e) => self.notify(format!("Report could not be saved: {e}")),

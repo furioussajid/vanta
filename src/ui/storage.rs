@@ -75,14 +75,18 @@ impl App {
             return yes || no;
         }
         if !ui.button("Uninstall").on_hover_text(if g.store == "Steam" { "Steam asks first" } else { "Starts the game's own uninstaller" }).clicked() { return false; }
+        self.uninstall(g);
+        true
+    }
+    pub fn open_folder(&self, g: &Game) { if let Some(f) = library::root(g).or_else(|| Path::new(&g.exe).parent().map(PathBuf::from)) { thread::spawn(move || win::shell_open(&f.to_string_lossy(), "", false)); } }
+    pub fn uninstall(&mut self, g: &Game) {
         let (to, args) = match library::uninstall(g) {
-            Uninstall::Own(..) => { self.ask_delete = Some(g.id.clone()); return true; }
+            Uninstall::Own(..) => { self.ask_delete = Some(g.id.clone()); return; }
             Uninstall::Steam(id) => (format!("steam://uninstall/{id}"), String::new()),
             Uninstall::Folder(f) => { self.say("This game has no uninstaller. Its folder is shown now, so you can delete it yourself."); ("explorer.exe".into(), format!("/select,\"{}\"", f.display())) }
             Uninstall::List => ("ms-settings:appsfeatures".into(), String::new()),
         };
         thread::spawn(move || win::shell_open(&to, &args, false));
-        true
     }
 
     pub fn storage(&mut self, ui: &mut Ui, t: &Skin, d: &Data) {
@@ -169,7 +173,7 @@ impl App {
                     hit |= self.uninstall_button(ui, &g);
                     if self.ask_delete.as_ref() != Some(&g.id) && ui.button("Folder").clicked() {
                         hit = true;
-                        if let Some(f) = library::root(&g).or_else(|| Path::new(&g.exe).parent().map(PathBuf::from)) { thread::spawn(move || win::shell_open(&f.to_string_lossy(), "", false)); }
+                        self.open_folder(&g);
                     }
                 });
             }
