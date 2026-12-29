@@ -53,7 +53,7 @@ Versions are kept with git: one commit per change, and a tag (`v5`, `v6`) for ea
 
 Galaxy starts games that were added to it by hand with `GalaxyClient.exe /command=runGame /gameId=generic_<number>`. The number alone does not work.
 
-The window does not use OpenGL or any other graphics card drawing, because those windows flickered. `ui/raster.rs` draws the egui shapes on the processor and `ui/window.rs` copies only the changed part to the screen.
+The window does not use OpenGL or any other graphics card drawing, because those windows flickered. `ui/raster.rs` draws the egui shapes on the processor and `ui/window.rs` copies only the changed part to the screen. Only shapes that reach into the changed part become triangles. Rows of pixels are filled with SSE2, which every 64-bit processor has; tests compare that with the plain way. The window asks for a new picture only when something it shows has changed, and never more often than the screen refreshes.
 
 `VANTA_FRONT` names a file with a process number and a frame time in milliseconds. Together with `VANTA_SNAP` and `VANTA_DATA` it stands in for a game in front, so tuning can be tested without one.
 
@@ -83,6 +83,7 @@ The window does not use OpenGL or any other graphics card drawing, because those
 - An AI can only choose from the ladders. Any other value it names is dropped, or shown as advice for the game's menu.
 - Free Gemini keys may not search the web, so Vanta reads up to three guides from Steam and sends them along. Keys with billing search by themselves.
 - To add a game, write a function like `sekiro` and add its program name to `profile`. Only list values that the game itself writes.
+- `known.json` notes which setup was used last. A test in the game stores its list and result in the AI preset while that one is in use, and otherwise in the ready-made setup of the goal. A slower result puts back what was measured before.
 - When the game is too slow, neither the rules nor an AI answer may raise a setting. Advice for unknown games says "or lower", because Vanta cannot see the present values. A second measurement that is more than 4 % slower ends in "got slower", with a button that restores the old file and restarts the game.
 - Vanta never works a game's menu itself. Versions 10 and 11 tried that with text recognition, clicked the wrong entries and got stuck, because every menu is different. The user sets the listed values; `tune_watch` reads the settings file while the list is shown and ticks off what the game has saved. If the file then holds higher values than the list was made from, and the list did not ask for them, the list and the measurement no longer fit: the card says so and asks to measure again (`tune_old`). Crimson Desert writes its file at the moment Apply is confirmed. It names a preset either for the whole file or only for `EngineOptionGraphics`, with single values as lines inside, and leaves out Ray Reconstruction while it is off. The card names the values that were read and when the game saved them. `%APPDATA%\Vanta\tune.log` notes each list, restart and slower result; it stays on the PC.
 - Values set by hand are recorded for undo once the file shows them. If the file shows none of them after the second measurement, Vanta says so and does not suggest the same list again.
