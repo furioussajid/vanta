@@ -143,7 +143,7 @@ impl Doc {
     }
     /// Takes a line out again that was not there before.
     fn drop_line(&mut self, key: &str) -> bool {
-        let Some(i) = self.text.find(&format!(" Name=\"{key}\"")).filter(|_| key.ends_with("LevelSelect")) else { return false };
+        let Some(i) = self.text.find(&format!(" Name=\"{key}\"")).filter(|_| optional(key)) else { return false };
         let from = self.text[..i].rfind('\n').unwrap_or(i);
         let Some(end) = self.text[i..].find("/>").map(|n| i + n + 2).filter(|&e| !self.text[i..e].contains('\n')) else { return false };
         self.text.replace_range(from..end, "");
@@ -158,7 +158,7 @@ impl Doc {
             return true;
         }
         self.open_graphics();
-        let Some(attr) = group.strip_prefix('@').filter(|_| key.ends_with("LevelSelect") && !self.text.contains(&format!("Name=\"{key}\""))) else { return false };
+        let Some(attr) = group.strip_prefix('@').filter(|_| optional(key) && !self.text.contains(&format!("Name=\"{key}\""))) else { return false };
         let Some(i) = self.text.find("<EngineOptionGraphics ") else { return false };
         let Some(end) = self.text[i..].find('>').map(|n| i + n).filter(|&e| !self.text[..e].ends_with('/')) else { return false };
         debug_assert!(!attr.is_empty());
@@ -166,6 +166,10 @@ impl Doc {
         true
     }
 }
+
+/// Lines the game leaves out while they stand at its default. Those may be added and taken out again.
+fn optional(key: &str) -> bool { key.ends_with("LevelSelect") || is_switch(key) }
+fn is_switch(key: &str) -> bool { key.starts_with("_enable") && key != RECONSTRUCTION }
 
 // ---- what can be changed --------------------------------------------------
 /// Share of a frame's time one step costs, for the graphics card and the processor, and how much
@@ -191,6 +195,8 @@ pub struct Step { pub label: String, pub set: Vec<(String, String, String)> }
 pub struct Ladder { pub id: String, pub name: String, pub kind: Kind, pub steps: Vec<Step>, pub at: usize, floor: usize,
     /// Share of a frame's time saved by going down from each step, where it was measured for this game.
     cost: Vec<f32>,
+    /// Which of these were measured on this PC. They need no correction.
+    real: Vec<bool>,
     /// The file says where it stands. Otherwise the game uses its default, which only its menu shows.
     pub sure: bool,
     /// Page and label in the game's own menu, where they are known.
@@ -203,12 +209,38 @@ impl Ladder {
     fn new(doc: &Doc, id: &str, name: &str, kind: Kind, floor: usize, mut steps: Vec<Step>) -> Option<Self> {
         for s in &mut steps { s.set.retain(|(g, k, _)| doc.get(g, k).is_some()); }
         let at = steps.iter().rposition(|s| !s.set.is_empty() && s.set.iter().all(|(g, k, v)| doc.get(g, k).is_some_and(|x| same(x, v))))?;
-        (steps.len() > 1).then(|| Self { id: id.into(), name: name.into(), kind, floor: floor.min(at), steps, at, cost: vec![], sure: true, menu: "" })
+        (steps.len() > 1).then(|| Self { id: id.into(), name: name.into(), kind, floor: floor.min(at), steps, at, cost: vec![], real: vec![], sure: true, menu: "" })
     }
     #[cfg(test)]
-    pub fn sample(id: &str, name: &str, kind: Kind, steps: Vec<Step>, at: usize) -> Self { Self { id: id.into(), name: name.into(), kind, steps, at, floor: 0, cost: vec![], sure: true, menu: "" } }
+    pub fn sample(id: &str, name: &str, kind: Kind, steps: Vec<Step>, at: usize) -> Self { Self { id: id.into(), name: name.into(), kind, steps, at, floor: 0, cost: vec![], real: vec![], sure: true, menu: "" } }
     /// What going down from step `i` saves.
     fn share(&self, i: usize, cpu: bool) -> f32 { let c = self.kind.cost(); if cpu { c.1 } else { self.cost.get(i).copied().unwrap_or(c.0) } }
+    /// The same, corrected with what this PC has shown.
+    fn saves(&self, i: usize, cpu: bool, scale: f32) -> f32 {
+        if !cpu && self.real.get(i) == Some(&true) { self.cost[i] } else { (self.share(i, cpu) * scale).min(0.6) }
+    }
+    pub fn lowest(&self) -> usize { self.floor }
+    /// Where the game's menu has it.
+    pub fn place(&self) -> String { if self.menu.is_empty() { self.name.clone() } else { self.menu.into() } }
+    /// How much it is likely to matter for speed.
+    pub fn weight(&self) -> f32 { let known: f32 = self.cost.iter().copied().fold(0.0, f32::max); self.kind.cost().0 * 0.5 + if self.cost.is_empty() { self.kind.cost().0 } else { known } }
+    /// The measured steps, by label.
+    pub fn known_costs(&self) -> Vec<(&str, f32)> { self.steps.iter().enumerate().filter(|(i, _)| self.real.get(*i) == Some(&true)).map(|(i, s)| (s.label.as_str(), self.cost[i])).collect() }
+    pub fn measured(&self) -> bool { self.real.contains(&true) }
+    /// How much of a frame's time lies between two places, spread over the steps in between.
+    pub fn split(&self, low: usize, high: usize, share: f32) -> Vec<(String, f32)> {
+        let all: f32 = (low + 1..=high).map(|i| self.share(i, false)).sum();
+        (low + 1..=high).map(|i| { let part = if all > 0.0 { self.share(i, false) / all } else { 1.0 / (high - low) as f32 }; (self.steps[i].label.clone(), 1.0 - (1.0 - share).powf(part)) }).collect()
+    }
+    /// Takes over what was measured, given as the label of the upper step and the share it costs.
+    pub fn learn(&mut self, m: &[(String, f32)]) {
+        let mut cost: Vec<f32> = (0..self.steps.len()).map(|i| self.share(i, false)).collect();
+        let mut real = vec![false; cost.len()];
+        for (i, s) in self.steps.iter().enumerate().skip(1) { if let Some(x) = m.iter().find(|x| x.0 == s.label) { (cost[i], real[i]) = (x.1.clamp(0.0, 0.8), true); } }
+        // A step above one that is known to be heavy is hardly cheaper than that one.
+        for i in 2..cost.len() { if !real[i] && real[i - 1] { cost[i] = cost[i].max(cost[i - 1]); } }
+        if real.contains(&true) { (self.cost, self.real) = (cost, real); }
+    }
 }
 
 fn step(label: &str, set: &[(&str, &str, &str)]) -> Step { Step { label: label.into(), set: set.iter().map(|(g, k, v)| (g.to_string(), k.to_string(), v.to_string())).collect() } }
@@ -365,10 +397,11 @@ fn unreal(doc: Doc) -> Option<Profile> {
 pub const RECONSTRUCTION: &str = "_enableRayReconstruction";
 
 /// Crimson Desert writes every quality level by name. The names are the ones in its own program file.
-/// The costs follow Hardware Unboxed's test, in which few settings but the lighting matter.
+/// The costs were measured one by one on an RTX 3060, outdoors: few settings but shadows, ray tracing and upscaling matter.
+/// The two highest lighting levels follow Hardware Unboxed's test.
 /// `old` is an RTX 20 or 30 card, on which DLSS 4.5 takes far more time than 4.0.
 const NAMED: [&str; 7] = ["Minimum", "Low", "Medium", "High", "Ultra", "Cinematic", "Maximum"];
-fn line(group: &str, key: &str, v: &str) -> String { let attr = group.trim_start_matches('@'); format!("<{} Name=\"{key}\" {attr}=\"{v}\"/>", if attr == "_value" { "OptionStringVector" } else { "EnumSelectQualityLevel" }) }
+fn line(group: &str, key: &str, v: &str) -> String { let attr = group.trim_start_matches('@'); format!("<{} Name=\"{key}\" {attr}=\"{v}\"/>", if attr == "_value" { if is_switch(key) { "OptionBool" } else { "OptionStringVector" } } else { "EnumSelectQualityLevel" }) }
 
 fn crimson(doc: Doc, old: bool) -> Profile {
     use Kind::*;
@@ -382,10 +415,10 @@ fn crimson(doc: Doc, old: bool) -> Profile {
         // The very top is offered only where it is already in use, as a way down.
         let top = if doc.get(a, k) == Some("Maximum") { 7 } else { 6 };
         let steps: Vec<Step> = names[..top].iter().map(|n| step(n, &[(a, k, n)])).collect();
-        let new = Ladder::new(&doc, k, name, kind, 2, steps.clone()).or_else(|| doc.get(a, k).is_none().then(|| Ladder { id: k.into(), name: name.into(), kind, steps, at: preset.unwrap_or(3).min(top - 1), floor: 2.min(preset.unwrap_or(3)), cost: vec![], sure: preset.is_some(), menu: "" }));
+        let new = Ladder::new(&doc, k, name, kind, 2, steps.clone()).or_else(|| doc.get(a, k).is_none().then(|| Ladder { id: k.into(), name: name.into(), kind, steps, at: preset.unwrap_or(3).min(top - 1), floor: 2.min(preset.unwrap_or(3)), cost: vec![], real: vec![], sure: preset.is_some(), menu: "" }));
         let (label, cost) = match name {
-            "Textures" => ("Graphics > Texture Quality", [0.0; 7]), "Lighting" => ("Graphics > Lighting Quality", [0.0, 0.015, 0.015, 0.015, 0.015, 0.087, 0.36]), "Shadows" => ("Graphics > Shadow Quality", [0.0, 0.015, 0.015, 0.015, 0.015, 0.02, 0.02]),
-            "Reflections" => ("Graphics > Reflection Quality", [0.005; 7]), "Volumetric fog" => ("Graphics > Volumetric Fog Quality", [0.0, 0.015, 0.015, 0.015, 0.01, 0.01, 0.02]), "Foliage" => ("Graphics > Foliage Density", [0.01; 7]), "Models" => ("Graphics > Model Quality", [0.0, 0.016, 0.016, 0.016, 0.016, 0.038, 0.04]),
+            "Textures" => ("Graphics > Texture Quality", [0.0; 7]), "Lighting" => ("Graphics > Lighting Quality", [0.0, 0.015, 0.015, 0.005, 0.006, 0.087, 0.36]), "Shadows" => ("Graphics > Shadow Quality", [0.0, 0.015, 0.015, 0.055, 0.02, 0.03, 0.03]),
+            "Reflections" => ("Graphics > Reflection Quality", [0.003; 7]), "Volumetric fog" => ("Graphics > Volumetric Fog Quality", [0.0, 0.015, 0.015, 0.002, 0.002, 0.005, 0.02]), "Foliage" => ("Graphics > Foliage Density", [0.01; 7]), "Models" => ("Graphics > Model Quality", [0.0, 0.016, 0.016, 0.007, 0.007, 0.038, 0.04]),
             "Water" => ("Graphics > Water Quality", [0.003; 7]), "Effects" => ("Graphics > Effect Quality", [0.003; 7]), "Simulation" => ("Graphics > Simulation Quality", [0.003; 7]), _ => ("Graphics > Post-processing Effect Quality", [0.003; 7]),
         };
         l.extend(new.map(|x| Ladder { cost: cost.into(), menu: label, ..x }));
@@ -394,15 +427,20 @@ fn crimson(doc: Doc, old: bool) -> Profile {
     let sharp = [("Performance", "50%"), ("Balanced", "59%"), ("Quality", "67%"), ("Full resolution", "AA")];
     let up = Ladder::new(&doc, "_upscaleResolution", "Upscaling", Upscale, 0, sharp.iter().filter(|s| listed(s.1)).map(|(n, v)| step(n, &[("@_select", "_upscaleResolution", v)])).collect());
     let menu_upscaler = up.is_none();
-    l.extend(up.map(|x| Ladder { cost: if x.steps.len() == 4 { vec![0.0, 0.07, 0.08, 0.2] } else { vec![] }, menu: "Video > Upscale Resolution", ..x }));
+    l.extend(up.map(|x| Ladder { cost: x.steps.iter().enumerate().map(|(i, s)| if i == 0 { 0.0 } else { match s.label.as_str() { "Balanced" => 0.06, "Quality" => 0.05, _ => 0.2 } }).collect(), menu: "Video > Upscale Resolution", ..x }));
     if old {
         let v = ["NVIDIA DLSS 4.0", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.5 L"];
-        l.extend(Ladder::new(&doc, "_upscaleModeSelect", "DLSS version", Model, 0, v.iter().map(|v| step(v, &[("@_value", "_upscaleModeSelect", v)])).collect()).map(|x| Ladder { cost: vec![0.0, 0.18, 0.03], menu: "Video > Upscale Mode", ..x }));
+        l.extend(Ladder::new(&doc, "_upscaleModeSelect", "DLSS version", Model, 0, v.iter().map(|v| step(v, &[("@_value", "_upscaleModeSelect", v)])).collect()).map(|x| Ladder { cost: vec![0.0, 0.15, 0.03], menu: "Video > Upscale Mode", ..x }));
     }
     // By far the heaviest choice. The game leaves its line out while it is off.
     let at = doc.get("@_value", RECONSTRUCTION).is_some_and(|v| !same(v, "False"));
-    l.push(Ladder { id: RECONSTRUCTION.into(), name: "Ray Reconstruction".into(), kind: Rays, steps: vec![step("Off", &[("@_value", RECONSTRUCTION, "False")]), step("On", &[("@_value", RECONSTRUCTION, "True")])], at: at as usize, floor: 0, cost: vec![0.0; 2], sure: true,
+    l.push(Ladder { id: RECONSTRUCTION.into(), name: "Ray Reconstruction".into(), kind: Rays, steps: vec![step("Off", &[("@_value", RECONSTRUCTION, "False")]), step("On", &[("@_value", RECONSTRUCTION, "True")])], at: at as usize, floor: 0, cost: vec![0.0; 2], real: vec![], sure: true,
         menu: "Video > Ray Reconstruction" });
+    // Left out of the file while they are on, which is certain only for the higher presets.
+    for (key, name, kind, cost, menu) in [("_enableRaytracing", "Raytracing", Rays, 0.045, "Graphics > Raytracing"), ("_enableSmallScaleAutoplacement", "Decorative mesh", Plants, 0.012, "Graphics > Detail Decorative Mesh")] {
+        let now = doc.get("@_value", key);
+        l.push(Ladder { id: key.into(), name: name.into(), kind, steps: vec![step("Off", &[("@_value", key, "False")]), step("On", &[("@_value", key, "True")])], at: !now.is_some_and(|v| same(v, "False")) as usize, floor: 0, cost: vec![0.0, cost], real: vec![], sure: now.is_some() || preset.is_some_and(|p| p >= 4), menu });
+    }
     let also = vec![("@_selectPreset".into(), "<EngineOptionSave".into(), "Custom".into())];
     Profile { title: "Crimson Desert", ladders: l, limiter: None, cap: None, also, safe: true, menu_upscaler, doc }
 }
@@ -459,10 +497,45 @@ pub fn protected(g: &Game) -> bool {
 /// What a minute of play looked like.
 #[derive(Clone, Copy, Default, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Shot { pub fps: f32, pub low1: f32, pub cpu: f32, pub core: f32, pub gpu: Option<f32>, pub vram: Option<f32>, pub vram_total: Option<f32> }
+pub struct Shot { pub fps: f32, pub low1: f32, pub cpu: f32, pub core: f32, pub gpu: Option<f32>, pub vram: Option<f32>, pub vram_total: Option<f32>, /// FPS in the heaviest fifth of the way, 0 where it was not looked at.
+    pub hard: f32, /// Hardly anything moved, so heavier places are still to come.
+    pub still: bool }
+impl Shot {
+    /// The FPS that has to hold: the one of the heavy places, not the average.
+    pub fn pace(&self) -> f32 { if self.hard > 0.0 { self.hard } else { self.fps } }
+    /// The lowest FPS are far below even the heavy places: loading or the processor, which no graphics setting helps.
+    pub fn hitches(&self) -> bool { self.hard > 0.0 && self.low1 > 0.0 && self.low1 < self.hard * 0.65 }
+    /// The same play at another speed.
+    pub fn times(self, f: f32) -> Self { Self { fps: self.fps * f, low1: self.low1 * f, hard: self.hard * f, ..self } }
+}
+
+/// The way through the game while it is measured, cut into short stretches.
+#[derive(Clone, Default, Debug)]
+pub struct Route { all: Vec<f32>, ms: f32, n: u32, usual: f32 }
+impl Route {
+    /// `long` is the length of a stretch in seconds.
+    pub fn add(&mut self, ms: f32, long: f32) {
+        // A long pause is loading, and a single hitch says nothing about the place. The 1% low counts those.
+        if ms.is_nan() || !(0.05..250.0).contains(&ms) { return; }
+        if self.usual > 0.0 && ms > (self.usual * 3.0).max(50.0) { return; }
+        self.usual += (ms - self.usual) * if self.usual == 0.0 { 1.0 } else { 0.02 };
+        self.ms += ms;
+        self.n += 1;
+        if self.ms >= long * 1000.0 { self.all.push(self.n as f32 * 1000.0 / self.ms); (self.ms, self.n) = (0.0, 0); }
+    }
+    /// The FPS of the heaviest fifth, and whether the scene hardly changed at all.
+    pub fn judge(&self) -> (f32, bool) {
+        let mut v = self.all.clone();
+        if v.len() < 5 { return (0.0, false); }
+        v.sort_by(f32::total_cmp);
+        let n = (v.len() / 5).max(1);
+        let hard = v[..n].iter().sum::<f32>() / n as f32;
+        (hard, (v[v.len() - 1 - v.len() / 10] - v[v.len() / 10]) / (v.iter().sum::<f32>() / v.len() as f32) < 0.06)
+    }
+}
 
 impl From<&crate::analysis::Report> for Shot {
-    fn from(r: &crate::analysis::Report) -> Self { Self { fps: r.fps, low1: r.low1, cpu: r.cpu, core: r.core, gpu: r.gpu, vram: r.vram_max, vram_total: r.vram_total } }
+    fn from(r: &crate::analysis::Report) -> Self { Self { fps: r.fps, low1: r.low1, cpu: r.cpu, core: r.core, gpu: r.gpu, vram: r.vram_max, vram_total: r.vram_total, ..Default::default() } }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -480,17 +553,21 @@ pub fn target(aim: Aim, screen: f32, cap: Option<f32>) -> f32 {
 
 /// A little more than the target, so heavier scenes still hold it.
 const MARGIN: f32 = 1.08;
+/// How much faster than the goal the average has to be, so the heavy places hold it too.
+pub fn reserve(s: &Shot) -> f32 {
+    if s.hard <= 0.0 { MARGIN } else if s.still { 1.12 } else { (s.fps / s.hard).clamp(1.0, 1.4) * 1.02 }
+}
 /// The 1% low that still feels smooth, as a share of the target.
 pub const LOWS: f32 = 0.72;
 pub fn need(s: &Shot, target: f32) -> Need {
-    let slow = target / s.fps.max(1.0);
+    let slow = target / s.pace().max(1.0);
     match s.gpu {
         Some(g) if g < 90.0 && slow > 1.05 && (s.cpu >= 85.0 || s.core >= 92.0) => Need::Processor(slow),
         // Held by a limit: the unused part of the card says how fast it could go.
         Some(g) => {
             // Dips count as well, as long as the card is what causes them.
-            let dips = if g >= 90.0 && s.low1 > 0.0 { (target * LOWS / s.low1).min(1.12) } else { 0.0 };
-            Need::Card((target * MARGIN / (s.fps.max(1.0) * (95.0 / g.clamp(20.0, 95.0)))).max(dips))
+            let dips = if g >= 90.0 && s.low1 > 0.0 && !s.hitches() { (target * LOWS / s.low1).min(1.12) } else { 0.0 };
+            Need::Card((target * reserve(s) / (s.fps.max(1.0) * (95.0 / g.clamp(20.0, 95.0)))).max(dips))
         }
         None if slow > 1.03 => Need::Card(slow * MARGIN),
         None => Need::Fine,
@@ -505,7 +582,7 @@ pub fn choose(l: &[Ladder], s: &Shot, target: f32, scale: f32) -> (Vec<usize>, f
     let mut time = 1.0f32;
     // Estimates are least sure on the way up, so each round goes only so far.
     let most = |k: Kind| if k == Kind::Light { 1 } else { 2 };
-    let of = |x: &Ladder, from: usize, cpu: bool| (x.share(from, cpu) * scale).min(0.6);
+    let of = |x: &Ladder, from: usize, cpu: bool| x.saves(from, cpu, scale);
     // Overfull video memory makes every game stutter, whatever else is set.
     if full.is_some_and(|f| f > 0.95) && let Some(i) = l.iter().position(|x| x.kind == Kind::Textures && x.at > x.floor) { at[i] -= 1; }
     let mut lower = |goal: f32, cpu: bool| while time > goal {
@@ -520,7 +597,7 @@ pub fn choose(l: &[Ladder], s: &Shot, target: f32, scale: f32) -> (Vec<usize>, f
         Need::Card(n) if n > 1.03 => lower(1.0 / n, false),
         Need::Processor(n) => lower(1.0 / (n * MARGIN), true),
         // A game that dips needs its reserves.
-        Need::Card(n) if n < 0.95 && (s.low1 <= 0.0 || s.low1 >= target * LOWS * 0.95) => {
+        Need::Card(n) if n < 0.95 && (s.low1 <= 0.0 || s.hitches() || s.low1 >= target * LOWS * 0.95) => {
             let room = 1.0 / n;
             loop {
                 let can = |i: usize| {
@@ -543,7 +620,7 @@ pub fn choose(l: &[Ladder], s: &Shot, target: f32, scale: f32) -> (Vec<usize>, f
 
 /// The FPS factor that moving the settings to these places should bring.
 pub fn effect(l: &[Ladder], at: &[usize], scale: f32) -> f32 {
-    let cost = |l: &Ladder, i: usize| 1.0 - (l.share(i, false) * scale).min(0.6);
+    let cost = |l: &Ladder, i: usize| 1.0 - l.saves(i, false, scale);
     l.iter().zip(at).map(|(l, &a)| if a < l.at { (a + 1..=l.at).map(|i| 1.0 / cost(l, i)).product::<f32>() } else { (l.at + 1..=a).map(|i| cost(l, i)).product() }).product()
 }
 
@@ -564,7 +641,7 @@ impl Goal {
 /// The FPS to expect with the settings at these places, from a session measured at `base`.
 pub fn expected(l: &[Ladder], s: &Shot, base: &[usize], at: &[usize], scale: f32) -> f32 {
     let ratio = |cpu: bool| -> f32 { l.iter().zip(base).zip(at).map(|((l, &b), &a)| {
-        let cost = |i: usize| 1.0 - (l.share(i, cpu) * scale).min(0.6);
+        let cost = |i: usize| 1.0 - l.saves(i, cpu, scale);
         if a < b { (a + 1..=b).map(|i| 1.0 / cost(i)).product::<f32>() } else { (b + 1..=a).map(cost).product() }
     }).product() };
     let g = s.gpu.unwrap_or(95.0);
@@ -602,9 +679,12 @@ pub fn ready(l: &[Ladder], known: Option<(&Shot, &[usize])>, fps: f32, goal: Opt
     if s.vram.zip(s.vram_total).is_some_and(|(u, t)| u / t.max(0.1) > 0.95) { for (x, a) in l.iter().zip(&mut at).filter(|(x, _)| x.kind == Kind::Textures) { *a = (*a).min(x.at.saturating_sub(1).max(x.floor)); } }
     let want = if goal == Some(Goal::Speed) { fps } else {
         // Heavier scenes need a reserve, more so where the game was seen to dip.
-        let dips = if s.low1 > 0.0 && s.gpu.is_some_and(|g| g >= 90.0) { (LOWS * s.fps / s.low1).clamp(1.0, 1.12) } else { 1.0 };
-        fps * dips.max(1.05)
+        let dips = if s.low1 > 0.0 && s.gpu.is_some_and(|g| g >= 90.0) && !s.hitches() { (LOWS * s.fps / s.low1).clamp(1.0, 1.12) } else { 1.0 };
+        fps * dips.max(if s.hard > 0.0 { reserve(s) } else { 1.05 })
     };
+    // Where even the lowest would not reach the goal, steps that cost much picture for little speed are not taken.
+    let lowest: Vec<usize> = l.iter().zip(&at).map(|(x, &a)| if x.kind == Kind::Textures { a } else { x.floor.min(a) }).collect();
+    let steep = if goal != Some(Goal::Speed) && expected(l, s, base, &lowest, scale) < want { STEEP } else { f32::MAX };
     for deep in [false, true] {
         if deep && goal != Some(Goal::Speed) { break; }
         loop {
@@ -614,13 +694,24 @@ pub fn ready(l: &[Ladder], known: Option<(&Shot, &[usize])>, fps: f32, goal: Opt
                 let mut a = at.clone();
                 a[i] -= 1;
                 let gain = expected(l, s, base, &a, scale) / now - 1.0;
-                (gain > 0.004).then(|| (i, l[i].kind.cost().2 * (1.0 + 0.7 * (l[i].steps.len() - 1 - at[i]) as f32) / gain))
-            }).min_by(|a, b| a.1.total_cmp(&b.1));
+                (gain > 0.008).then(|| (i, l[i].kind.cost().2 * (1.0 + 0.7 * (l[i].steps.len() - 1 - at[i]) as f32) / gain))
+            }).filter(|x| x.1 < steep).min_by(|a, b| a.1.total_cmp(&b.1));
             let Some((i, _)) = next else { break };
             at[i] -= 1;
         }
     }
     at
+}
+
+/// The picture lost for each share of speed won, above which a step is not worth it.
+const STEEP: f32 = 130.0;
+/// The best picture that holds the goal, once enough costs are known from this PC. What is free stays at its highest.
+pub fn solve(l: &[Ladder], s: &Shot, target: f32, goal: Goal, scale: f32) -> Option<Vec<usize>> {
+    if l.iter().filter(|x| x.measured()).count() < 3 || goal == Goal::Speed || s.gpu.is_none() || matches!(need(s, target), Need::Processor(_)) { return None; }
+    let base: Vec<usize> = l.iter().map(|x| x.at).collect();
+    // What was never measured goes up one step at most.
+    let top: Vec<usize> = l.iter().zip(highest(l, Some(s), &base)).map(|(x, t)| if x.measured() || x.kind == Kind::Textures { t } else { t.min(x.at + 1) }).collect();
+    Some(ready(l, Some((s, &base)), target, Some(goal), scale, Some(&top)))
 }
 
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
@@ -663,7 +754,7 @@ impl Profile {
     fn edits(&self, set: &[(String, String, String)]) -> Vec<Edit> {
         set.iter().filter_map(|(g, k, v)| {
             // A quality level at its default has no line yet. It gets one, and loses it again when undone.
-            let old = self.doc.get(g, k).or_else(|| (g.starts_with('@') && k.ends_with("LevelSelect")).then_some(""))?; (!same(old, v)).then(|| Edit { group: g.clone(), key: k.clone(), old: old.into(), new: v.clone() }) }).collect()
+            let old = self.doc.get(g, k).or_else(|| (g.starts_with('@') && optional(k)).then_some(""))?; (!same(old, v)).then(|| Edit { group: g.clone(), key: k.clone(), old: old.into(), new: v.clone() }) }).collect()
     }
     /// Raises a frame rate limit that is below the target. A game's own limit of 0 is no limit.
     pub fn unlimit(&self, target: f32) -> Option<Change> {
@@ -701,9 +792,39 @@ impl Profile {
         groups.dedup();
         groups.into_iter().flat_map(|g| self.doc.pairs(g).into_iter().map(move |(k, v)| (g.clone(), k, v))).filter(|x| { let k = x.1.to_lowercase(); !SCREEN.iter().any(|s| k.contains(s)) }).collect()
     }
+    /// Every other setting in the file that may matter for speed: group, key and value.
+    pub fn others(&self) -> Vec<(String, String, String)> {
+        const NOT: &[&str] = &["resolution", "screen", "window", "position", "monitor", "display", "adapter", "device", "refresh", "version", "last", "hdr", "framerate", "fps", "vsync", "volume", "audio", "sound", "music", "voice", "benchmark", "width", "height", "gamma", "brightness", "contrast", "mouse", "key", "pad", "controller", "language", "subtitle", "camera", "fov", "font", "hud", "sensitiv", "invert", "vibrat", "reflex", "color", "tutorial", "account", "language", "preset"];
+        let mut all = vec![];
+        if self.doc.text.contains("<EngineOptionSave ") {
+            let area = self.doc.text.split_once("<EngineOptionGraphics ").and_then(|x| x.1.split_once("</EngineOptionGraphics>")).map_or("", |x| x.0);
+            for t in area.split('<').skip(1) {
+                let of = |a: &str| t.split_once(&format!(" {a}=\"")).and_then(|x| x.1.split_once('"')).map(|x| x.0.to_string());
+                for a in ["_value", "_select"] { if let (Some(n), Some(v)) = (of("Name"), of(a)) { all.push((format!("@{a}"), n, v)); } }
+            }
+        } else if self.doc.xml { all = self.raw(); } else {
+            let groups: Vec<&str> = self.doc.text.lines().map(str::trim).filter(|t| t.starts_with('[') && t.ends_with(']')).map(|t| &t[1..t.len() - 1]).collect();
+            for g in groups { all.extend(self.doc.pairs(g).into_iter().map(|(k, v)| (g.to_string(), k, v))); }
+        }
+        let own: Vec<(&str, &str)> = self.ladders.iter().flat_map(|l| l.steps.iter().flat_map(|s| s.set.iter().map(|x| (x.0.as_str(), x.1.as_str())))).collect();
+        all.retain(|(g, k, v)| { let n = k.to_lowercase(); !NOT.iter().any(|s| n.contains(s)) && !own.contains(&(g.as_str(), k.as_str())) && !v.is_empty() && v.len() < 24 && v.chars().all(|c| c.is_alphanumeric() || " .%_-".contains(c)) });
+        all
+    }
+    /// Adds the settings that were found in this game's file, with the two values the game itself has written.
+    pub fn add_found(&mut self, found: &[Found]) {
+        for f in found {
+            if self.ladders.iter().any(|l| l.steps.iter().any(|s| s.set.iter().any(|x| x.0 == f.group && x.1 == f.key))) { continue; }
+            // Only lines that can come and go may be missing.
+            if [&f.low, &f.high].iter().any(|v| v.is_empty()) && !(f.group.starts_with('@') && optional(&f.key)) { continue; }
+            let now = self.doc.get(&f.group, &f.key);
+            let Some(at) = [&f.low, &f.high].iter().position(|v| same(v, now.unwrap_or_default())) else { continue };
+            let one = |v: &String, other: &String| Step { label: value_name(v, other), set: vec![(f.group.clone(), f.key.clone(), v.clone())] };
+            self.ladders.push(Ladder { id: f.key.clone(), name: key_name(&f.key), kind: key_kind(&f.key), steps: vec![one(&f.low, &f.high), one(&f.high, &f.low)], at, floor: 0, cost: vec![0.0, f.cost], real: vec![false, true], sure: true, menu: "" });
+        }
+    }
     /// The places in the file Vanta relies on. What the game leaves out now and then does not count.
     pub fn keys(&self) -> Vec<(String, String, String)> {
-        self.ladders.iter().filter(|l| l.id != RECONSTRUCTION && !l.id.ends_with("LevelSelect")).flat_map(|l| l.steps[l.at].set.iter().map(|s| (s.0.clone(), s.1.clone(), l.name.clone()))).filter(|k| self.doc.get(&k.0, &k.1).is_some()).collect()
+        self.ladders.iter().filter(|l| l.id != RECONSTRUCTION && !optional(&l.id)).flat_map(|l| l.steps[l.at].set.iter().map(|s| (s.0.clone(), s.1.clone(), l.name.clone()))).filter(|k| self.doc.get(&k.0, &k.1).is_some()).collect()
     }
     /// The form of the file, where it says so itself. Crimson Desert counts its versions.
     pub fn form(&self) -> String {
@@ -730,6 +851,36 @@ impl Profile {
         }
         all
     }
+}
+/// A setting Vanta did not know, noticed when the user changed it in the game's menu and its cost was measured.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Found { pub group: String, pub key: String, /// The faster value and the prettier one, as the game wrote them. Empty while the game leaves the line out.
+    pub low: String, pub high: String, pub cost: f32 }
+fn value_name(v: &str, other: &str) -> String {
+    let on = |v: &str| match v.to_lowercase().as_str() { "true" | "on" => Some(true), "false" | "off" => Some(false), _ => None };
+    match on(v).or_else(|| if v.is_empty() { on(other).map(|o| !o) } else { None }) { Some(true) => "On".into(), Some(false) => "Off".into(), None if v.is_empty() => "Game default".into(), None => v.into() }
+}
+/// "_enableContactShadows" or "bUseRayTracing" as words.
+pub fn key_name(key: &str) -> String {
+    let mut k = key.rsplit('.').next().unwrap_or(key).trim_matches('_');
+    for p in ["enable", "Enable", "bUse", "bEnable", "use", "is"] { if let Some(r) = k.strip_prefix(p) && r.starts_with(char::is_uppercase) { k = r; } }
+    if let Some(r) = k.strip_prefix('b') && r.starts_with(char::is_uppercase) { k = r; }
+    for e in ["LevelSelect", "Select", "Quality"] { if let Some(r) = k.strip_suffix(e) && r.len() > 2 { k = r; } }
+    let mut out = String::new();
+    let mut small = false;
+    for c in k.chars() {
+        if c == '_' { if !out.ends_with(' ') { out.push(' '); } small = false; continue; }
+        if c.is_uppercase() && small { out.push(' '); }
+        out.push(if out.is_empty() { c.to_ascii_uppercase() } else if small && c.is_uppercase() { c.to_ascii_lowercase() } else { c });
+        small = c.is_lowercase();
+    }
+    out
+}
+fn key_kind(key: &str) -> Kind {
+    let k = key.to_lowercase();
+    for (w, kind) in [("raytrac", Kind::Rays), ("shadow", Kind::Shadows), ("reflect", Kind::Reflections), ("illumination", Kind::Light), ("lumen", Kind::Light), ("light", Kind::Light), ("fog", Kind::Fog), ("volumetric", Kind::Fog), ("cloud", Kind::Fog), ("occlusion", Kind::Occlusion), ("foliage", Kind::Plants), ("grass", Kind::Plants),
+        ("hair", Kind::Hair), ("water", Kind::Water), ("crowd", Kind::People), ("distance", Kind::Distance), ("texture", Kind::Textures), ("displace", Kind::Surface), ("tessell", Kind::Surface)] { if k.contains(w) { return kind; } }
+    Kind::Effects
 }
 /// Moves the finished file into place. A virus scanner may hold a new file for a moment, so it is tried for up to two seconds.
 fn put(tmp: &Path, to: &Path) -> io::Result<()> {
@@ -779,7 +930,7 @@ pub fn write(id: &str, file: &Path, edits: &[Edit]) -> Result<(), String> {
     if !copy.exists() { fs::copy(file, &copy).map_err(|e| format!("No backup could be made, so nothing was changed: {e}"))?; }
     let mut keys: Vec<(String, String)> = vec![];
     if d.text.contains("<EngineOptionSave ") { keys = crimson(d.clone(), false).ladders.iter().filter(|l| l.id.ends_with("LevelSelect")).map(|l| { let s = &l.steps[0].set[0]; (s.0.clone(), s.1.clone()) }).collect(); }
-    if edits.iter().any(|e| e.key.ends_with("LevelSelect") && !e.new.is_empty()) {
+    if edits.iter().any(|e| e.group.starts_with('@') && optional(&e.key) && !e.new.is_empty()) {
         // The preset cannot be put together again from single values, so the file as it was is kept for that.
         let before = d.bytes();
         if d.spell_out(&keys) { fs::write(safe.join(WHOLE), before).map_err(|e| format!("No backup could be made, so nothing was changed: {e}"))?; }
@@ -793,7 +944,7 @@ pub fn write(id: &str, file: &Path, edits: &[Edit]) -> Result<(), String> {
 pub fn held(file: &Path, all: &[Change]) -> Vec<bool> {
     let d = Doc::open(file);
     // A line that is gone means a preset or the game's default was picked: Crimson Desert leaves those out.
-    all.iter().map(|c| !c.edits.is_empty() && d.as_ref().is_some_and(|d| c.edits.iter().all(|e| d.get(&e.group, &e.key).map_or_else(|| e.key == RECONSTRUCTION && e.new == "False" || e.group.starts_with('@') && e.key != RECONSTRUCTION && match d.preset() { Some(p) if NAMED.contains(&p) => p == e.new, _ => !e.old.is_empty() }, |v| same(v, &e.new))))).collect()
+    all.iter().map(|c| !c.edits.is_empty() && d.as_ref().is_some_and(|d| c.edits.iter().all(|e| d.get(&e.group, &e.key).map_or_else(|| e.key == RECONSTRUCTION && e.new == "False" || is_switch(&e.key) && e.new != "False" || e.group.starts_with('@') && e.key != RECONSTRUCTION && !is_switch(&e.key) && match d.preset() { Some(p) if NAMED.contains(&p) => p == e.new, _ => !e.old.is_empty() }, |v| same(v, &e.new))))).collect()
 }
 pub fn reverted(file: &Path, edits: &[Edit]) -> usize { Doc::open(file).map_or(0, |d| edits.iter().filter(|e| d.get(&e.group, &e.key).map_or(!e.group.starts_with('@'), |v| !same(v, &e.new))).count()) }
 
@@ -949,11 +1100,67 @@ mod tests {
         for e in c.iter().flat_map(|c| &c.edits) { assert!(d.set(&e.group, &e.key, &e.new)); }
         assert!(d.text.contains("::Default.engineoption\"") && !d.text.contains("::Ultra") && d.text.matches("LevelSelect\"").count() == 11);
         let q = crimson(d, true);
-        for (l, a) in p.ladders.iter().zip(&at).filter(|(l, _)| l.id != RECONSTRUCTION) { assert_eq!(level(&q, &l.name), l.steps[*a].label, "{}", l.name); }
+        for (l, a) in p.ladders.iter().zip(&at).filter(|(l, _)| l.id.ends_with("LevelSelect")) { assert_eq!(level(&q, &l.name), l.steps[*a].label, "{}", l.name); }
         // A line that was added goes away again.
         let mut d = doc("w.xml", b"<A>\n<EngineOptionGraphics Name=\"g\" T=\"x\">\n</EngineOptionGraphics>\n</A>");
         let old = d.text.clone();
         assert!(d.set("@_select", "_waterQualityLevelSelect", "Low") && d.drop_line("_waterQualityLevelSelect") && d.text == old);
+    }
+    /// Walking through a level: most of it fast, a fifth heavy.
+    #[test]
+    fn the_heavy_places_have_to_hold_the_goal() {
+        let walk = |fps: &[f32]| { let mut r = Route::default(); for f in fps { for _ in 0..(f * 3.05) as usize { r.add(1000.0 / f, 3.0); } } r.judge() };
+        let (hard, still) = walk(&[84.0, 82.0, 85.0, 70.0, 83.0, 84.0, 72.0, 85.0, 83.0, 84.0]);
+        assert!((hard - 71.0).abs() < 2.0 && !still, "{hard} {still}");
+        assert!(walk(&[80.0; 12]).1 && walk(&[80.0; 3]) == (0.0, false));
+        // The average is above the goal, the heavy places are not.
+        let s = Shot { hard: 66.0, ..shot(76.0, Some(97.0)) };
+        assert!(matches!(need(&s, 74.0), Need::Card(n) if n > 1.1) && s.pace() == 66.0);
+        let p = crimson(doc("r.xml", PRESET.as_bytes()), true);
+        let base: Vec<usize> = p.ladders.iter().map(|l| l.at).collect();
+        let at = ready(&p.ladders, Some((&s, &base)), 74.0, Some(Goal::Screen), 1.0, None);
+        assert!(expected(&p.ladders, &s, &base, &at, 1.0) * 66.0 / 76.0 >= 74.0);
+    }
+    #[test]
+    fn measured_costs_decide_what_is_lowered() {
+        let mut p = crimson(doc("m.xml", PRESET.as_bytes()), true);
+        let set = |p: &mut Profile, n: &str, c: &[(&str, f32)]| p.ladders.iter_mut().find(|l| l.name == n).unwrap().learn(&c.iter().map(|x| (x.0.to_string(), x.1)).collect::<Vec<_>>());
+        let s = Shot { hard: 64.0, ..shot(70.0, Some(98.0)) };
+        assert!(solve(&p.ladders, &s, 74.0, Goal::Screen, 1.0).is_none());
+        // Here the fog is dear and the shadows are free, unlike in the table.
+        set(&mut p, "Shadows", &[("Ultra", 0.0), ("High", 0.0)]);
+        set(&mut p, "Volumetric fog", &[("Ultra", 0.12), ("High", 0.10)]);
+        set(&mut p, "Lighting", &[("Ultra", 0.0), ("High", 0.0)]);
+        let at = solve(&p.ladders, &s, 74.0, Goal::Screen, 1.0).unwrap();
+        let to = |n: &str| { let i = p.ladders.iter().position(|l| l.name == n).unwrap(); p.ladders[i].steps[at[i]].label.clone() };
+        assert!(to("Volumetric fog") != "Ultra" && ["Ultra", "Cinematic"].contains(&to("Shadows").as_str()) && to("Upscaling") == "Quality", "{at:?}");
+        // Two steps measured at once are spread over both.
+        let l = p.ladders.iter().find(|l| l.name == "Water").unwrap();
+        let c = l.split(2, 4, 0.19);
+        assert!(c.len() == 2 && (c.iter().map(|x| 1.0 - x.1).product::<f32>() - 0.81).abs() < 0.001 && c[0].0 == "High");
+    }
+    #[test]
+    fn unknown_settings_join_the_list() {
+        let text = PRESET.replace("\t\t</EngineOptionResolution>\n", "\t\t</EngineOptionResolution>\n\t\t<EngineOptionGraphics Name=\"g\">\n\t\t\t<OptionBool Name=\"_useContactShadows\" _value=\"True\"/>\n\t\t\t<OptionFloat Name=\"_mouseSensitivity\" _value=\"0.5\"/>\n\t\t</EngineOptionGraphics>\n");
+        let mut p = crimson(doc("f.xml", text.as_bytes()), true);
+        assert_eq!(p.others(), [("@_value".to_string(), "_useContactShadows".to_string(), "True".to_string())]);
+        let f = Found { group: "@_value".into(), key: "_useContactShadows".into(), low: "False".into(), high: "True".into(), cost: 0.08 };
+        let n = p.ladders.len();
+        p.add_found(&[f.clone(), f, Found { group: "@_value".into(), key: "_gone".into(), low: "1".into(), high: "2".into(), cost: 0.1 }]);
+        let l = p.ladders.last().unwrap();
+        assert!(p.ladders.len() == n + 1 && l.name == "Contact shadows" && l.kind == Kind::Shadows && l.measured() && l.steps[l.at].label == "On" && p.others().is_empty());
+        assert_eq!([key_name("bUseRayTracing"), key_name("r.Lumen.HardwareRayTracing"), key_name("_hairQualityLevelSelect"), key_name("sg.FoliageQuality")], ["Ray tracing", "Hardware ray tracing", "Hair", "Foliage"]);
+        // The Unreal file as well, and only what could be a graphics setting.
+        let u = unreal(doc("GameUserSettings.ini", b"[ScalabilityGroups]\r\nsg.ShadowQuality=3\r\n[/Script/Game.Settings]\r\nbUseNanite=True\r\nMasterVolume=0.8\r\nResolutionSizeX=1920\r\n"));
+        assert_eq!(u.unwrap().others(), [("/Script/Game.Settings".to_string(), "bUseNanite".to_string(), "True".to_string())]);
+    }
+    #[test]
+    fn a_switch_is_written_and_taken_out_again() {
+        let text = "<A>\n<EngineOptionGraphics Name=\"g\" Template=\"/OS_M_Windows::Ultra.engineoptiongraphics\">\n</EngineOptionGraphics>\n</A>";
+        let mut d = doc("s.xml", text.as_bytes());
+        assert!(d.set("@_value", "_enableRaytracing", "False"));
+        assert!(d.text.contains("<OptionBool Name=\"_enableRaytracing\" _value=\"False\"/>"));
+        assert!(d.drop_line("_enableRaytracing") && d.text == text && !d.set("@_value", "_other", "False"));
     }
     /// Taken from the game itself: Ultra picked after a mix of values, then Ray Reconstruction turned on.
     #[test]
@@ -970,7 +1177,7 @@ mod tests {
         // Every listed change can be written, and nothing is said about what is already off.
         let (at, _) = choose(&p.ladders, &shot(54.0, Some(98.0)), 74.0, 1.0);
         let c = p.changes(&at, &BTreeMap::new());
-        assert!(c.len() >= 3 && c.iter().all(|c| !c.edits.is_empty() && c.name != "Ray Reconstruction"), "{c:?}");
+        assert!(c.len() >= 2 && c.iter().all(|c| !c.edits.is_empty() && c.name != "Ray Reconstruction"), "{c:?}");
         let mut d = p.doc.clone();
         for e in c.iter().flat_map(|c| &c.edits) { assert!(d.set(&e.group, &e.key, &e.new)); }
         let r = crimson(d.clone(), true);
@@ -1020,7 +1227,7 @@ mod tests {
         for f in [30.0, 45.0, 55.0, 65.0] { for t in guide(&shot(f, Some(99.0)), 75.0, true) { assert!(["or lower", "or faster", "Off", "Low"].iter().any(|k| t.value.contains(k)), "{} {}", t.name, t.value); } }
     }
     fn unreal_doc(v: &str) -> Profile { unreal(doc("GameUserSettings.ini", format!("[ScalabilityGroups]\nsg.ResolutionQuality=100\nsg.ViewDistanceQuality={v}\nsg.ShadowQuality={v}\nsg.GlobalIlluminationQuality={v}\nsg.ReflectionQuality={v}\nsg.PostProcessQuality={v}\nsg.TextureQuality={v}\nsg.EffectsQuality={v}\nsg.FoliageQuality={v}\n\n[/Script/Engine.GameUserSettings]\nFrameRateLimit=30.000000\n").as_bytes())).unwrap() }
-    fn shot(fps: f32, gpu: Option<f32>) -> Shot { Shot { fps, low1: fps * 0.8, cpu: 40.0, core: 70.0, gpu, vram: Some(5.0), vram_total: Some(12.0) } }
+    fn shot(fps: f32, gpu: Option<f32>) -> Shot { Shot { fps, low1: fps * 0.8, cpu: 40.0, core: 70.0, gpu, vram: Some(5.0), vram_total: Some(12.0), ..Default::default() } }
 
     #[test]
     fn slow_games_get_lighter_and_fast_ones_prettier() {
@@ -1058,7 +1265,7 @@ mod tests {
     fn ready_setups_fit_their_goal() {
         let l = sample_profile("High", true).ladders;
         let base: Vec<usize> = l.iter().map(|x| x.at).collect();
-        let s = Shot { fps: 70.0, low1: 56.0, cpu: 40.0, core: 60.0, gpu: Some(98.0), vram: Some(5.0), vram_total: Some(12.0) };
+        let s = Shot { fps: 70.0, low1: 56.0, cpu: 40.0, core: 60.0, gpu: Some(98.0), vram: Some(5.0), vram_total: Some(12.0), ..Default::default() };
         assert!((expected(&l, &s, &base, &base, 1.0) - 70.0).abs() < 0.1);
         let make = |g: Goal| { let at = ready(&l, Some((&s, &base)), g.fps(74.0, None), Some(g), 1.0, None); (expected(&l, &s, &base, &at, 1.0), at.iter().sum::<usize>(), at) };
         let (screen, speed, looks) = (make(Goal::Screen), make(Goal::Speed), make(Goal::Looks));

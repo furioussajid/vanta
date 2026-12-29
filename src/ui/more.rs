@@ -34,7 +34,7 @@ impl Default for Pick { fn default() -> Self { Self::Goal(Goal::Screen) } }
 
 fn look(g: &Game, cfg: &Config, protected: bool) -> Found {
     let exe = known::get(&g.id).map(|k| k.exe).filter(|e| !e.is_empty()).unwrap_or(g.exe.clone());
-    let p = if cfg.anti_cheat == AntiCheat::On { None } else { tune::profile(&exe, sensors::card().0.contains("RTX")).filter(|p| p.safe || !protected) };
+    let p = if cfg.anti_cheat == AntiCheat::On { None } else { tune::profile(&exe, sensors::card().0.contains("RTX")).filter(|p| p.safe || !protected).map(|p| known::fit(&g.id, p)) };
     let setups = known::setups(&g.id);
     let check = p.as_ref().map(|p| known::state(&g.id, p)).unwrap_or_default();
     Found {
@@ -78,6 +78,7 @@ impl App {
         if let Some(f) = s.refresh(ui.ctx(), g, &self.cfg) {
             self.speed(ui, t, d, g, &f.points);
             self.setups(ui, t, d, g, &f, &mut s);
+            self.compare(ui, t, &g.id, d.live.tune.rev);
             self.copies(ui, t, d, g, &f, &mut s);
         }
         self.shown = s;
@@ -186,8 +187,8 @@ impl App {
         let typed = s.fps.trim().parse::<f32>().ok().filter(|v| (20.0..=500.0).contains(v));
         let goal = match s.pick { Pick::Goal(k) => k.fps(f.hz, p.cap), Pick::Own => typed.unwrap_or(Goal::Screen.fps(f.hz, p.cap)), _ => saved.map_or(0.0, |x| x.fps) };
         let test = |ui: &mut Ui, me: &mut Self, first: bool| {
-            if playing { if ui.add_enabled(!busy, Button::new(if first { "Test 45 seconds in the game" } else { "Test again" })).on_hover_text("Go back to the game and play a normal scene. The result is saved here.").clicked() { me.cmd(Cmd::Tune { ai: false }); } }
-            else { let k = &me.cfg.key_tune; t.dim(ui, format!("{} start the game, go to a normal scene and press {}. Vanta measures 45 seconds and saves the result here.", if first { "This game was not tested yet:" } else { "To test again:" }, if k.is_empty() { "Tune in Vanta" } else { k })); }
+            if playing { if ui.add_enabled(!busy, Button::new(if first { "Test one minute in the game" } else { "Test again" })).on_hover_text("Go back to the game and keep moving, also through busy places. The result is saved here.").clicked() { me.cmd(Cmd::Tune { ai: false }); } }
+            else { let k = &me.cfg.key_tune; t.dim(ui, format!("{} start the game, walk through a busy place and press {}. Vanta measures one minute and saves the result here.", if first { "This game was not tested yet:" } else { "To test again:" }, if k.is_empty() { "Tune in Vanta" } else { k })); }
         };
         match s.pick {
             // Values without a measurement would only be a guess.
@@ -212,7 +213,7 @@ impl App {
                 ui.label(RichText::new(format!("About {:.0} FPS", r.fps)).font(bold(18.0)).color(if r.fps < goal * 0.93 { WARM } else { t.accent }));
                 let day = day_text(r.when);
                 let day = if day == "Today" || day == "Yesterday" { day.to_lowercase() } else { format!("on {day}") };
-                t.dim(ui, format!("{}{}", if r.fps < goal * 0.93 { format!("{goal:.0} FPS is out of reach. ") } else { String::new() }, if r.tested { format!("Saved from the 45 second test {day}.") } else { format!("Estimated from a session {day}. The 45 second test makes it exact.") }));
+                t.dim(ui, format!("{}{}", if r.fps < goal * 0.93 { format!("{goal:.0} FPS is out of reach. ") } else { String::new() }, if r.tested { format!("Saved from the one minute test {day}.") } else { format!("Estimated from a session {day}. The one minute test makes it exact.") }));
             });
         } else if let Some((shot, base)) = known {
             ui.horizontal(|ui| { ui.label(RichText::new(format!("About {:.0} FPS", tune::expected(l, shot, base, at, f.scale))).font(bold(18.0)).color(t.accent)); t.dim(ui, "An estimate from your measured FPS."); });
@@ -229,6 +230,10 @@ impl App {
                 if !two || i % 2 == 1 { ui.end_row(); }
             }
         });
+        // The dearest first. What is free is worth knowing too.
+        let mut paid: Vec<(f32, String)> = l.iter().flat_map(|x| x.known_costs().into_iter().map(|(n, c)| (c, format!("{} {n} {}", x.name, if c > 0.0 { format!("{:.0}%", (c * 100.0).max(1.0)) } else { "free".into() })))).collect();
+        paid.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !paid.is_empty() { t.dim(ui, format!("Measured cost of single steps on this PC: {}.", paid.into_iter().map(|p| p.1).collect::<Vec<_>>().join(", "))); }
         let same = l.iter().zip(at.iter()).all(|(x, a)| x.at == *a);
         let values: Vec<(String, String)> = l.iter().zip(at.iter()).filter(|(x, a)| x.sure || x.at != **a).map(|(x, &a)| (x.id.clone(), x.steps[a].label.clone())).collect();
         t.dim(ui, if same { "The game is set like this now." } else { "Coloured values differ from what the game has now. Nothing changes until you press Use." });

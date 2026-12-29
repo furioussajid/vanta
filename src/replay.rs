@@ -276,10 +276,12 @@ fn run(cfg: Config, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>) {
 }
 
 /// One JPEG of the screen, held in memory only.
-pub fn screenshot() -> Option<Vec<u8>> {
+pub fn screenshot() -> Option<Vec<u8>> { picture(1280, 4) }
+/// `width` in pixels. A lower `q` is a finer picture.
+pub fn picture(width: u32, q: u32) -> Option<Vec<u8>> {
     let adapter = config::load::<Encoder>("encoder.json").map_or(0, |e| e.adapter);
     let o = win::quiet(tool("ffmpeg.exe")?).args(["-hide_banner", "-loglevel", "error", "-init_hw_device", &format!("d3d11va=dx:{adapter}"), "-filter_hw_device", "dx",
-        "-f", "lavfi", "-i", "ddagrab=framerate=30,hwdownload,format=bgra,scale=1280:-2,format=yuvj420p", "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1"])
+        "-f", "lavfi", "-i", &format!("ddagrab=framerate=30,hwdownload,format=bgra,scale='min({width},iw)':-2,format=yuvj420p"), "-frames:v", "1", "-c:v", "mjpeg", "-q:v", &q.to_string(), "-f", "image2pipe", "pipe:1"])
         .stdin(Stdio::null()).output().ok()?;
     (o.status.success() && o.stdout.starts_with(&[0xff, 0xd8])).then_some(o.stdout)
 }

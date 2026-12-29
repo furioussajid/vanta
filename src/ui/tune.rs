@@ -52,11 +52,21 @@ impl App {
             Stage::Measure | Stage::Check => { t.card(ui, |ui| {
                 t.title(ui, &format!("Measuring {}", s.game));
                 ui.label(RichText::new(format!("{:.0} s left", s.left.ceil())).font(num(34.0)).color(t.accent));
-                ui.add(ProgressBar::new(1.0 - s.left / tuner::SECS).fill(t.accent));
-                t.dim(ui, "Go back to the game and keep playing. The countdown runs only while the game is in front.");
+                ui.add(ProgressBar::new(1.0 - s.left / tuner::secs()).fill(t.accent));
+                t.dim(ui, "Go back to the game and keep moving, also through crowds, water and thick plants. The goal has to hold there too. The countdown runs only while the game is in front.");
                 if ui.button("Stop").clicked() { self.cmd(Cmd::TuneStop); }
             }); }
             Stage::Think => { t.card(ui, |ui| { t.title(ui, if s.ai { "Reading guides and asking Gemini" } else { "Choosing settings" }); numbers(ui, t, s.before.as_ref(), None, 0.0); if s.ai { t.dim(ui, "This usually takes under a minute. You can keep playing."); } }); }
+            Stage::Learn => { t.card(ui, |ui| {
+                t.title(ui, &format!("Learning what settings cost in {}, {} of {}", s.game, s.trial.n, s.trial.of));
+                row(ui, t, &s.trial.place, &s.trial.from, &s.trial.to, if s.trial.seen { "Measuring" } else { "Set this in the game's menu and press Apply" }, s.trial.seen.then_some(true));
+                if !s.note.is_empty() { ui.label(&s.note); }
+                t.dim(ui, "Stay in the game's menu, so the picture does not change. Vanta compares the speed just before and just after each change. Leave what you have changed, the list at the end sets everything.");
+                ui.horizontal(|ui| {
+                    if t.primary(ui, "Stop and make the list").clicked() { self.cmd(Cmd::Tune { ai: s.ai }); }
+                    if ui.button("Pass over this one").clicked() { self.cmd(Cmd::TuneLearn); }
+                });
+            }); }
             Stage::Plan => self.tune_plan(ui, t, &s),
             Stage::Closing | Stage::Starting => { t.card(ui, |ui| {
                 t.title(ui, if s.stage == Stage::Closing { "Waiting for the game to close" } else { "Starting the game again" });
@@ -65,7 +75,7 @@ impl App {
             }); }
             Stage::Again => { t.card(ui, |ui| {
                 t.title(ui, "Now go back to the same place");
-                t.dim(ui, format!("Play the same scene as before, so the comparison is fair.{}", if self.cfg.key_tune.is_empty() { String::new() } else { format!(" Then press {} in the game.", self.cfg.key_tune) }));
+                t.dim(ui, format!("Take the same way as before, so the comparison is fair.{}", if self.cfg.key_tune.is_empty() { String::new() } else { format!(" Then press {} in the game.", self.cfg.key_tune) }));
                 if !s.note.is_empty() { ui.label(&s.note); }
                 ui.horizontal(|ui| {
                     if ui.add_enabled_ui(d.live.game.is_some(), |ui| t.primary(ui, "Measure again")).inner.clicked() { self.cmd(Cmd::Tune { ai: s.ai }); }
@@ -88,10 +98,12 @@ impl App {
                         }
                         if t.primary(ui, "Finish").clicked() { self.cmd(Cmd::TuneStop); }
                         if ui.add_enabled(d.live.game.is_some(), Button::new("Tune again")).clicked() { self.cmd(Cmd::Tune { ai: s.ai }); }
+                        self.learn_button(ui, d);
                     });
                 });
             }
         }
+        if s.stage == Stage::Done && !s.game_id.is_empty() { self.compare(ui, t, &s.game_id, s.rev); }
         if matches!(s.stage, Stage::Plan | Stage::Done) { self.chat_answer(ui, t); }
         if !s.stage.busy() { self.tuned_list(ui, t, d); }
     }
@@ -101,7 +113,7 @@ impl App {
         t.card(ui, |ui| {
             t.title(ui, &game.as_ref().map_or("Tune a game".to_string(), |g| format!("Tune {g}")));
             if s.stage == Stage::Failed { ui.label(RichText::new(&s.note).color(WARM)); }
-            t.dim(ui, "Finds the settings that look best at a steady speed on this PC. Vanta measures 45 seconds of play, shows what it would change, and does nothing until you agree.");
+            t.dim(ui, "Finds the settings that look best at a steady speed on this PC. Vanta measures a minute of play, shows what it would change, and does nothing until you agree.");
             ui.add_space(4.0);
             let h = choice(ui, "Goal", &mut self.cfg.tune_aim, &[(Aim::Looks, "Best picture, 60 FPS"), (Aim::Balanced, "Balanced"), (Aim::Speed, "Highest FPS")]);
             self.changed(h);
@@ -110,15 +122,23 @@ impl App {
             ui.add_enabled_ui(game.is_some() && (d.ready || d.live.fps > 0.0), |ui| ui.horizontal(|ui| {
                 if t.primary(ui, "Tune this game").on_hover_text("Uses measurements and Vanta's own rules. Nothing is sent anywhere.").clicked() { self.cmd(Cmd::Tune { ai: false }); }
                 if ui.button("Tune with AI").on_hover_text("Also reads player guides and asks Gemini").clicked() { self.cmd(Cmd::Tune { ai: true }); }
+                self.learn_button(ui, d);
             }));
             if game.is_none() { t.dim(ui, format!("Start a game and go to a normal scene.{}", if self.cfg.key_tune.is_empty() { String::new() } else { format!(" In the game you can also press {}.", self.cfg.key_tune) })); }
             t.dim(ui, "Tune with AI sends the game's name, its graphics settings, your FPS and the names of your graphics card and processor to Google.");
         });
         t.section(ui, "How it works", "", |ui| {
+            t.dim(ui, "Move while Vanta measures. Crowds, water and thick plants are the slowest places, and the goal has to hold there, not only where you stand still.");
+            t.dim(ui, "Learn costs: you change a few settings one by one in the game's menu, and Vanta measures what each really costs on this PC. Then it lowers only what gains speed and leaves free settings high. Settings Vanta did not know join the list this way.");
             t.dim(ui, "A list over the game shows what to set in the game's own menu. Vanta never clicks in the game. For known games it reads the settings file and ticks off what you have set.");
             t.dim(ui, "Known games: Vanta can also write the settings file itself. The game must restart for that, because games read this file only when they start. A copy of the old file is kept, and Undo brings the old settings back.");
             t.dim(ui, "Other games and games with anti-cheat: you get the list only. After setting it, measure again. You can go on round after round, until the game holds your screen's speed with a good 1% low. Settings never go below the point where the game starts to look bad. If the game got slower, Vanta says so and offers the way back.");
         });
+    }
+
+    /// Only for games whose settings file Vanta can read, which the core says when it is pressed.
+    fn learn_button(&mut self, ui: &mut Ui, d: &Data) {
+        if ui.add_enabled(d.live.game.is_some(), Button::new("Learn costs")).on_hover_text("Change up to 6 settings one by one in the game's menu. Vanta measures what each costs on this PC. About 2 minutes.").clicked() { self.cmd(Cmd::TuneLearn); }
     }
 
     fn tune_plan(&mut self, ui: &mut Ui, t: &Skin, s: &Tuning) {
@@ -139,6 +159,7 @@ impl App {
                 if t.primary(ui, "I set them. Measure again").clicked() { self.cmd(Cmd::TuneReady); }
                 if s.auto { if ui.button("I saved. Set them and restart").clicked() { self.cmd(Cmd::TuneApply); } }
                 else if ui.button("Restart the game").on_hover_text("For games that use new settings only after a restart. Save first.").clicked() { self.cmd(Cmd::TuneRestart); }
+                if !s.read.is_empty() && ui.button("Learn costs first").on_hover_text("Change up to 6 settings one by one in the game's menu, and Vanta measures what each costs on this PC. The list is then made again.").clicked() { self.cmd(Cmd::TuneLearn); }
                 if ui.button("Cancel").clicked() { self.cmd(Cmd::TuneStop); }
             });
         });

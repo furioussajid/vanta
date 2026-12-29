@@ -1,6 +1,6 @@
 //! What Vanta remembers about tuning a game: how much its settings really bring on this PC,
 //! whether an update changed the settings file, and the setups the user saved.
-use crate::{config, history, library::Game, trend, tune::{self, Change, Edit, Goal, Profile, Shot}};
+use crate::{config, history, library::Game, sensors, trend, tune::{self, Change, Edit, Found, Goal, Profile, Shot}};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -27,6 +27,12 @@ pub struct Known {
     pub using: String,
     /// The AI preset as it was measured, in case its new list turns out slower.
     before_ai: Option<Setup>,
+    /// What single steps cost on this PC: by setting, the label of the upper step and its share of a frame's time.
+    pub costs: BTreeMap<String, Vec<(String, f32)>>,
+    /// The graphics card these belong to.
+    card: String,
+    /// Settings of this game that Vanta found by itself.
+    pub found: Vec<Found>,
 }
 /// One ready-made setup: id and value of each setting, and the FPS it should bring.
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
@@ -41,7 +47,7 @@ fn labels(p: &Profile, at: &[usize]) -> Vec<(String, String)> { p.ladders.iter()
 #[serde(default)]
 pub struct Base { pub shot: Shot, pub at: Vec<(String, String)>, pub when: i64 }
 impl Base { pub fn places(&self, p: &Profile) -> Vec<usize> { places(p, &self.at) } }
-impl Default for Known { fn default() -> Self { Self { app: String::new(), exe: String::new(), build: String::new(), keys: vec![], form: String::new(), told: String::new(), scale: 1.0, rounds: 0, base: None, ready: vec![], before: None, start: vec![], using: String::new(), before_ai: None } } }
+impl Default for Known { fn default() -> Self { Self { app: String::new(), exe: String::new(), build: String::new(), keys: vec![], form: String::new(), told: String::new(), scale: 1.0, rounds: 0, base: None, ready: vec![], before: None, start: vec![], using: String::new(), before_ai: None, costs: BTreeMap::new(), card: String::new(), found: vec![] } } }
 
 /// Result of looking at the settings file after an update.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -93,6 +99,20 @@ pub fn state(id: &str, p: &Profile) -> Check { match get(id) { Some(mut k) if !k
 /// Remembers how much a change really brought, so the next estimate is closer.
 pub fn learn(id: &str, scale: f32) { change(id, |k| { k.scale = scale.clamp(0.3, 2.0); k.rounds += 1; }); }
 pub fn scale(id: &str) -> Option<f32> { get(id).filter(|k| k.rounds > 0).map(|k| k.scale) }
+
+/// Brings what was measured on this PC into the settings of a game.
+pub fn fit(id: &str, mut p: Profile) -> Profile {
+    let Some(k) = get(id) else { return p };
+    p.add_found(&k.found);
+    // On another graphics card everything costs something else.
+    if k.card == sensors::card().0 { for l in &mut p.ladders { if let Some(c) = k.costs.get(&l.id) { l.learn(c); } } }
+    p
+}
+/// Keeps measured costs. The heavier of two places counts more, so the goal also holds there.
+pub fn cost(id: &str, setting: &str, new: &[(String, f32)]) {
+    change(id, |k| { let card = sensors::card().0; if k.card != card { k.costs.clear(); k.card = card; } let v = k.costs.entry(setting.into()).or_default(); for (n, c) in new { match v.iter_mut().find(|x| x.0 == *n) { Some(x) => x.1 = if *c > x.1 { *c } else { (x.1 + c) / 2.0 }, None => v.push((n.clone(), *c)) } } });
+}
+pub fn find(id: &str, f: Found) { change(id, |k| { k.costs.remove(&f.key); k.found.retain(|x| x.group != f.group || x.key != f.key); k.found.push(f); }); }
 
 fn told(p: &Profile) -> Vec<(String, String)> { p.ladders.iter().map(|l| (l.id.clone(), l.steps[l.at].label.clone())).collect() }
 pub fn begin(id: &str, p: &Profile) { change(id, |k| k.start = told(p)); }
@@ -286,7 +306,7 @@ mod tests {
     #[test]
     fn ready_setups_stay_when_the_file_changes() {
         let (played, other) = (sample_profile("High", true), sample_profile("Ultra", true));
-        let shot = Shot { fps: 70.0, low1: 56.0, cpu: 40.0, core: 60.0, gpu: Some(98.0), vram: Some(5.0), vram_total: Some(12.0) };
+        let shot = Shot { fps: 70.0, low1: 56.0, cpu: 40.0, core: 60.0, gpu: Some(98.0), vram: Some(5.0), vram_total: Some(12.0), ..Default::default() };
         let id = format!("Test:ready{}", std::process::id());
         let here: Vec<usize> = played.ladders.iter().map(|l| l.at).collect();
         let mut at = here.clone();
@@ -308,7 +328,7 @@ mod tests {
     #[test]
     fn a_test_on_the_ai_preset_improves_only_that() {
         let p = sample_profile("High", true);
-        let shot = Shot { fps: 59.0, low1: 46.0, cpu: 40.0, core: 60.0, gpu: Some(98.0), vram: Some(5.0), vram_total: Some(12.0) };
+        let shot = Shot { fps: 59.0, low1: 46.0, cpu: 40.0, core: 60.0, gpu: Some(98.0), vram: Some(5.0), vram_total: Some(12.0), ..Default::default() };
         let id = format!("Test:onai{}", std::process::id());
         let here: Vec<usize> = p.ladders.iter().map(|l| l.at).collect();
         let mut at = here.clone();

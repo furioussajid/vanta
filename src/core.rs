@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::{P
 pub enum Cmd {
     Gaming { on: bool }, Launch { id: String }, SaveReplay, Bench, Overlay, Preview, Help, ShowUi, Quit, Sync, UpdateCheck, Update,
     FlushDns, ReconnectWifi, Rescan, Setup, SetKey { key: String }, NewPhoneCode, Usb,
-    Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneSwap, TuneOld, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
+    Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneSwap, TuneOld, TuneLearn, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
     /// Graphics setups and save copies of one game.
     SetupSave { id: String, name: String }, SetupUse { id: String, name: String }, SetupDelete { id: String, name: String },
     /// A list made in the window: id and value of each setting, and the FPS it aims for.
@@ -43,7 +43,7 @@ pub struct Core {
     start: Instant,
     preview: AtomicU64,
     bench: AtomicBool,
-    game_front: AtomicBool,
+    pub(crate) game_front: AtomicBool,
     /// Shown right now. Starts fresh with every game.
     overlay_on: AtomicBool,
     /// A short message over the game, and whether it is good news.
@@ -56,6 +56,9 @@ pub struct Core {
     /// The stage the card over the game shows, and since when.
     card_seen: Mutex<Option<(crate::tuner::Stage, u8, Instant)>>,
     pub(crate) job: Mutex<Option<crate::tuner::Job>>,
+    /// Watches what single settings cost.
+    pub(crate) learner: Mutex<Option<crate::learn::Learner>>,
+    pub(crate) views: Mutex<crate::views::Waiting>,
 }
 
 pub const MSG_CONFIG: u32 = WM_APP + 1;
@@ -71,7 +74,7 @@ impl Core {
         let cfg = Config::load();
         Arc::new(Self { overlay_on: AtomicBool::new(cfg.overlay_auto), flash: Mutex::new(None), games: RwLock::new(library::scan(&cfg)), cfg: RwLock::new(cfg), live: RwLock::default(), token: win::random_token(), port: AtomicU32::new(0), shot: Mutex::new(None), main_thread, link: Link::new(),
             quitting: AtomicBool::new(false), active: Mutex::new(None), recorder: Mutex::new(None), seen_ui: AtomicU64::new(0), start: Instant::now(), preview: AtomicU64::new(0), bench: AtomicBool::new(false),
-            game_front: AtomicBool::new(false), declined: AtomicBool::new(false), awaited: Mutex::new(None), card_seen: Mutex::new(None), job: Mutex::new(None) })
+            game_front: AtomicBool::new(false), declined: AtomicBool::new(false), awaited: Mutex::new(None), card_seen: Mutex::new(None), job: Mutex::new(None), learner: Mutex::new(None), views: Mutex::default() })
     }
     fn now(&self) -> u64 { self.start.elapsed().as_secs() + 100 }
     pub fn touch(&self) { self.seen_ui.store(self.now(), Relaxed); }
@@ -165,6 +168,7 @@ impl Core {
             Cmd::UpdateCheck => self.update_check(true),
             Cmd::Update => self.update_now()?,
             Cmd::TuneSwap => { self.show_card(); if let Err(e) = self.tune_swap() { self.say_on_screen(e.clone(), false); return Err(e); } }
+            Cmd::TuneLearn => { self.show_card(); if let Err(e) = self.tune_learn() { self.say_on_screen(e.clone(), false); return Err(e); } }
             Cmd::TuneOld => { self.show_card(); if let Err(e) = self.tune_restart(crate::tuner::Restart::Back) { self.say_on_screen(e.clone(), false); return Err(e); } }
             Cmd::TuneKey => {
                 // Without the card in view the key does the plain thing: measure.
@@ -417,6 +421,7 @@ impl Core {
         let (mut play, mut bench): (Option<Playing>, Option<Session>) = (None, None);
         // Measuring for tuning, and how long the game has been in front without a frame.
         let (mut tune, mut blind, mut had): (Option<Session>, f32, u64) = (None, 0.0, 0);
+        let mut route = tune::Route::default();
         let (mut last_slow, mut last_pid) = (Instant::now() - Duration::from_secs(5), 0);
         let mut looked = Instant::now();
         // While a game restarts for tuning, gaming mode stays exactly as it is until the game is back.
@@ -467,7 +472,11 @@ impl Core {
                 let b = src.poll(&self.link, p.pid);
                 if !b.frames.is_empty() {
                     recent.push(&b.frames);
-                    if p.pid == front { b.frames.iter().for_each(|&f| p.watch.frame(f)); }
+                    if p.pid == front {
+                        b.frames.iter().for_each(|&f| p.watch.frame(f));
+                        if tune.is_some() { b.frames.iter().for_each(|&f| route.add(f, crate::tuner::secs() / 20.0)); }
+                        self.learn_frames(&b.frames);
+                    }
                     // A game in the background runs slower, so only play counts for tuning.
                     for s in [Some(&mut p.session), bench.as_mut(), tune.as_mut().filter(|_| p.pid == front)].into_iter().flatten() { b.frames.iter().for_each(|&f| s.frames.add(f)); s.latency(&b.latency); }
                 }
@@ -484,6 +493,7 @@ impl Core {
                     self.link.keep_alive();
                     let mut hw = sensors.read();
                     if let Some(t) = self.link.cpu_temp() { hw.cpu_temp = Some(t); }
+                    if let Some(g) = win::rehearsal_card() { (hw.gpu, hw.cpu, hw.cpu_max_core) = (Some(g), 40.0, 60.0); }
                     let st = recent.stats();
                     let fps = if play.is_some() { recent.fps() } else { 0.0 };
                     let ping = self.live.read().unwrap().net.ping;
@@ -505,15 +515,15 @@ impl Core {
                         self.finish(bench.take().unwrap().finish());
                     }
                     let left = match (&mut tune, crate::tuner::measuring(self) && play.is_some()) {
-                        (None, true) => { (blind, had) = (0.0, 0); tune = play.as_ref().map(|p| Session::new(&p.game.name, true)); None }
-                        (Some(s), true) => { if self.game_front.load(Relaxed) { let d = dt.as_secs_f32().min(3.0); if s.frames.count > had { (had, blind) = (s.frames.count, 0.0); s.sample(&hw, fps, ping, d); } else { blind += d; } } Some((crate::tuner::SECS - s.t).max(0.0)) }
+                        (None, true) => { (blind, had) = (0.0, 0); route = Default::default(); tune = play.as_ref().map(|p| Session::new(&p.game.name, true)); None }
+                        (Some(s), true) => { if self.game_front.load(Relaxed) { let d = dt.as_secs_f32().min(3.0); if s.frames.count > had { (had, blind) = (s.frames.count, 0.0); s.sample(&hw, fps, ping, d); } else { blind += d; } } Some((crate::tuner::secs() - s.t).max(0.0)) }
                         (Some(_), false) => { tune = None; None }
                         _ => None,
                     };
                     if left == Some(0.0) || tune.is_some() && blind >= 20.0 {
                         // Without frames for so long, there is nothing to measure.
                         let r = tune.take().unwrap().finish();
-                        let shot = crate::tune::Shot { fps: if blind >= 20.0 { 0.0 } else { r.fps }, low1: r.low1, cpu: r.cpu, core: r.core, gpu: r.gpu, vram: r.vram_max, vram_total: r.vram_total };
+                        let shot = crate::tune::Shot { fps: if blind >= 20.0 { 0.0 } else { r.fps }, low1: r.low1, cpu: r.cpu, core: r.core, gpu: r.gpu, vram: r.vram_max, vram_total: r.vram_total, hard: route.judge().0, still: route.judge().1 };
                         blind = 0.0;
                         let (c, g, pid) = (self.clone(), play.as_ref().unwrap().game.clone(), play.as_ref().unwrap().pid);
                         thread::spawn(move || c.measured(shot, g, pid));
@@ -521,6 +531,7 @@ impl Core {
                         thread::sleep(Duration::from_millis(100));
                     }
                     self.tune_watch();
+                    self.learn_tick();
                     let mut l = self.live.write().unwrap();
                     if let Some(s) = left { l.tune.left = s; }
                     l.alert = if !cfg.alerts { None } else if hw.cpu_temp.is_some_and(|t| t >= cfg.cpu_alert) { Some(format!("CPU is hot: {:.0}°C", hw.cpu_temp.unwrap())) }
@@ -549,7 +560,8 @@ impl Core {
                         src.stop();
                         self.link.watch(0);
                         self.bench.store(false, Relaxed);
-                        { let mut l = self.live.write().unwrap(); if l.tune.stage.measuring() { l.tune.stage = crate::tuner::Stage::Failed; l.tune.note = "The game closed before the measurement was done.".into(); } }
+                        { let mut l = self.live.write().unwrap(); if l.tune.stage.measuring() || l.tune.stage == crate::tuner::Stage::Learn { l.tune.stage = crate::tuner::Stage::Failed; l.tune.note = "The game closed before the measurement was done.".into(); } }
+                        self.learn_over();
                         if held.is_none() { self.declined.store(false, Relaxed); }
                         { let mut l = self.live.write().unwrap(); l.game = None; l.fps = 0.0; l.low1 = 0.0; l.latency = None; l.frame_graph.clear(); }
                         let start = p.log.start;
@@ -616,6 +628,7 @@ impl Core {
         thread::spawn(move || if let Some(p) = c.settings_of(&g, &exe) {
             let (k, news) = crate::known::check(&g.id, &exe, &p);
             crate::known::begin(&g.id, &p);
+            c.learn_watch(&g, &exe, &p);
             if k.updated { tune::diary(&format!("{}: updated. {}", g.name, k.text().unwrap_or("The settings file still fits.".into()))); }
             if news && let Some(s) = k.text() { c.say_on_screen(if k.stop { "Game updated: Vanta does not know its settings file any more" } else { "Game updated: some settings are gone from its file" }, false); c.notify(format!("{}: {s}", g.name)); }
         });

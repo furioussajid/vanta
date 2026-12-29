@@ -431,6 +431,10 @@ mod tests {
             assert!(p.width() > 300 && p.height() > 100);
             if let Ok(d) = std::env::var("VANTA_SHOTS") { p.save_png(format!("{d}/card_{n}.png")).unwrap(); }
         }
+        let learn = Tuning { stage: Stage::Learn, trial: crate::learn::Trial { place: "Graphics > Volumetric Fog Quality".into(), from: "Ultra".into(), to: "Medium".into(), n: 2, of: 6, seen: false }, note: "Shadows is free here.".into(), ..Default::default() };
+        let d = card(&learn, "Alt+F7", &["Alt+F6", "Alt+F3"]).unwrap();
+        assert!(d.rows.len() == 1 && d.keys.len() == 3 && d.note.contains("press Apply"));
+        if let Ok(p) = std::env::var("VANTA_SHOTS") { draw_card(&Config::default(), &d, &f, &b).save_png(format!("{p}/card_learn.png")).unwrap(); }
         for theme in [ThemeKind::Minimal, ThemeKind::Neon, ThemeKind::Glass] {
             for style in [OverlayStyle::Minimal, OverlayStyle::Compact, OverlayStyle::Full] {
                 let p = draw(&Config { theme, overlay_style: style, overlay_scale: 1.0, ..Default::default() }, &l, &f, &b);

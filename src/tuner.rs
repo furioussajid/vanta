@@ -8,12 +8,13 @@ use std::{collections::BTreeMap, path::Path, sync::{Arc, atomic::Ordering::Relax
 pub enum Stage { #[default] Idle, /// Measuring the game as it is.
     Measure, Think, /// Changes are listed and wait for a yes.
     Plan, Closing, Starting, /// Waiting for the user to be back in the same scene.
-    Again, Check, Done, Failed }
+    Again, Check, Done, Failed, /// Settings are changed one by one to learn what each costs.
+    Learn }
 impl Stage {
     pub fn measuring(self) -> bool { matches!(self, Self::Measure | Self::Check) }
     /// The game is closed on purpose and comes back.
     pub fn restarting(self) -> bool { matches!(self, Self::Closing | Self::Starting) }
-    pub fn busy(self) -> bool { self.measuring() || self.restarting() || matches!(self, Self::Think) }
+    pub fn busy(self) -> bool { self.measuring() || self.restarting() || matches!(self, Self::Think | Self::Learn) }
 }
 
 /// What the window shows. Part of the live state.
@@ -39,11 +40,13 @@ pub struct Tuning {
     pub moved: bool,
     /// Goes up whenever a saved result changes.
     pub rev: u32,
+    /// The setting to try now, while learning.
+    pub trial: crate::learn::Trial,
 }
 
 /// What the background part remembers about the game being tuned.
 #[derive(Clone)]
-pub struct Job { game: Game, exe: String, hz: f32, dlss: bool, scale: f32, gain: f32, first: Shot, last: Shot, asked: Vec<Asked>, /// The game's settings file, if Vanta knows it.
+pub struct Job { pub(crate) game: Game, exe: String, hz: f32, dlss: bool, scale: f32, gain: f32, first: Shot, last: Shot, asked: Vec<Asked>, /// The game's settings file, if Vanta knows it.
     file: String, /// Name of the setup that is being set, for a restart that does only that.
     setup: String, /// Measured once more after a slower result.
     again: bool,
@@ -52,7 +55,7 @@ pub struct Job { game: Game, exe: String, hz: f32, dlss: bool, scale: f32, gain:
     /// Made the game slower, so left alone.
     skip: Vec<String>,
     /// Where each setting stood in the file when the list was made, and how old that file was.
-    places: Vec<(String, usize)>, saved: i64 }
+    pub(crate) places: Vec<(String, usize)>, saved: i64 }
 
 /// One setting of the present round.
 #[derive(Clone)]
@@ -66,7 +69,13 @@ pub enum Restart { /// Write the listed changes.
     Plain, /// Write a saved setup. Nothing is measured after it.
     Setup }
 
-pub const SECS: f32 = 45.0;
+pub const SECS: f32 = 60.0;
+/// Tests in a hidden window may run faster than real play.
+pub fn pace() -> f32 {
+    static P: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *P.get_or_init(|| win::rehearsal().and(std::env::var("VANTA_SECS").ok()).and_then(|s| s.parse::<f32>().ok()).map_or(1.0, |s| (s / SECS).clamp(0.05, 1.0)))
+}
+pub fn secs() -> f32 { SECS * pace() }
 /// The form an AI has to answer in.
 const FORM: &str = "Answer only with JSON, no other text: {\"settings\":[{\"id\":\"\",\"value\":\"\",\"why\":\"\"}],\"menu\":[{\"name\":\"\",\"value\":\"\",\"why\":\"\"}]}. In settings use only the ids and allowed values given above, or leave it empty if none were given. Put up to 8 other settings of the game's own menu that change the speed or the picture in menu, but none that are already listed above, and not the resolution, window mode or frame rate limit. Each why has at most 10 words.";
 
@@ -80,17 +89,20 @@ impl Core {
     }
 
     /// Starts measuring, or measures again when changes were just made. Pressing it while measuring stops.
-    pub fn tune(&self, ai: bool) -> Result<(), String> {
+    pub fn tune(self: &Arc<Self>, ai: bool) -> Result<(), String> {
         let (name, stage, id) = { let l = self.live.read().unwrap(); (l.game.clone(), l.tune.stage, l.tune.game_id.clone()) };
         if stage.measuring() { return self.tune_stop(); }
+        if stage == Stage::Learn { self.learn_end(); return Ok(()); }
         if stage.busy() { return Err("Tuning is already busy.".into()); }
         let name = name.ok_or("Start the game first and go to a normal scene. Then tune it.")?;
         let g = self.games.read().unwrap().iter().find(|g| g.name == name).cloned().ok_or("This game is not on the Games page.")?;
         let again = stage == Stage::Again && id == g.id;
         self.tuning_set(|t| {
             if again { t.stage = Stage::Check; } else { *t = Tuning { stage: Stage::Measure, game_id: g.id.clone(), game: g.name.clone(), ai, rev: t.rev, ..Default::default() }; }
-            (t.left, t.note) = (SECS, String::new());
+            (t.left, t.note) = (secs(), String::new());
         });
+        // Same place, new settings: the picture to compare with.
+        if again && let Some(p) = self.job.lock().unwrap().clone().and_then(|j| self.own_profile(&j)) { self.view_after(&g.id, p.reading()); }
         // What was learned about this game stays for the next round.
         if !again { let mut j = self.job.lock().unwrap(); if j.as_ref().is_some_and(|j| j.game.id != g.id) { *j = None; } }
         Ok(())
@@ -119,6 +131,7 @@ impl Core {
         skip.retain(|s| !up.contains(s));
         let job = Job { hz: win::screen_hz(pid), dlss: sensors::card().0.contains("RTX"), game: g, exe, scale, gain: 1.0, first: shot, last: shot, asked: vec![], file: String::new(), setup: String::new(), again: false, lowered, skip, places: vec![], saved: 0 };
         *self.job.lock().unwrap() = Some(job.clone());
+        if let Some(p) = self.own_profile(&job) { self.view_before(&job.game.id, p.reading(), shot.fps); }
         if ai { self.plan_with_ai(job) } else { self.plan(&job, None) }
     }
 
@@ -127,7 +140,7 @@ impl Core {
     pub(crate) fn settings_of(&self, g: &Game, exe: &str) -> Option<Profile> {
         if self.config().anti_cheat == AntiCheat::On { return None; }
         let p = tune::profile(exe, sensors::card().0.contains("RTX"))?;
-        (p.safe || !tune::protected(g)).then_some(p)
+        (p.safe || !tune::protected(g)).then(|| known::fit(&g.id, p))
     }
 
     /// Saves what the game's file says now under a name.
@@ -289,7 +302,7 @@ impl Core {
         let nothing = changes.is_empty() && tips.is_empty();
         if let Some(x) = self.job.lock().unwrap().as_mut() { (x.gain, x.asked, x.file, x.again) = (gain, asked, file, false); (x.places, x.saved) = (places, saved); }
         tune::diary(&format!("{}: {:.0} FPS, 1% low {:.0}, goal {target:.0}. File saved {}: {}. List: {}", j.game.name, j.last.fps, j.last.low1, history::stamp_text(saved), tune::read_text(&read, 99), changes.iter().map(|c| format!("{} {} to {}", c.name, c.from, c.to)).collect::<Vec<_>>().join(", ")));
-        let note = if nothing { ending(&j.last, target, p.as_ref().is_some_and(|p| p.title == "Crimson Desert")) }
+        let note = if nothing { ending(&j.last, target, p.as_ref()) }
             else if auto || check.stop { String::new() }
             else if p.is_some() { "The settings file already fits. What is left is in the game's own menu.".into() }
             else if tune::protected(&j.game) || cfg.anti_cheat == AntiCheat::On { "This game has anti-cheat, so Vanta does not touch its files. Set these in the game's menu.".into() }
@@ -307,6 +320,21 @@ impl Core {
         });
     }
 
+    /// Makes the list again with the costs that were just learned. False when nothing was measured in play yet.
+    pub(crate) fn plan_learned(&self, g: &Game, exe: &str) -> bool {
+        let Some(mut j) = self.job.lock().unwrap().clone().filter(|j| j.game.id == g.id && !j.places.is_empty() && j.last.fps > 0.0) else { return false };
+        let Some(p) = self.settings_of(g, exe) else { return false };
+        // The settings were changed while learning, so the speed from before is brought up to date.
+        let base: Vec<usize> = p.ladders.iter().map(|l| j.places.iter().find(|x| x.0 == l.id).map_or(l.at, |x| x.1.min(l.steps.len() - 1))).collect();
+        let now: Vec<usize> = p.ladders.iter().map(|l| l.at).collect();
+        let speed = |at: &[usize]| tune::expected(&p.ladders, &j.last, &base, at, j.scale);
+        j.last = j.last.times(speed(&now) / speed(&base).max(1.0));
+        *self.job.lock().unwrap() = Some(j.clone());
+        self.tuning_set(|t| { t.round = t.round.saturating_sub(1); t.worse = false; t.rev += 1; });
+        self.plan(&j, None);
+        true
+    }
+
     /// Files a result under the setup that was measured. A list from an AI never replaces a ready-made setup.
     fn keep_test(&self, j: &Job, p: &Profile, by_ai: bool, t: known::Test) {
         let id = &j.game.id;
@@ -315,7 +343,8 @@ impl Core {
     fn goal(&self) -> Goal { match self.config().tune_aim { Aim::Balanced => Goal::Screen, Aim::Speed => Goal::Speed, Aim::Looks => Goal::Looks } }
     /// The places Vanta's own rules choose for the next round.
     fn pick(&self, j: &Job, p: &Profile, s: &Shot, target: f32) -> Vec<usize> {
-        let mut at = tune::choose(&p.ladders, s, target, j.scale).0;
+        // With costs from this PC the best mix is worked out. Without them each round only goes a careful step.
+        let mut at = tune::solve(&p.ladders, s, target, self.goal(), j.scale).unwrap_or_else(|| tune::choose(&p.ladders, s, target, j.scale).0);
         self.settled(j, p, &mut at);
         // Looked up in the menu once, as nothing else costs as much.
         if matches!(tune::need(s, target), Need::Card(n) if n > 1.03) && let Some(i) = p.ladders.iter().position(|l| l.id == RECONSTRUCTION) && !j.skip.iter().any(|x| x == RECONSTRUCTION) { at[i] = 0; }
@@ -323,7 +352,7 @@ impl Core {
     }
     /// Takes back choices that earlier rounds have ruled out.
     fn settled(&self, j: &Job, p: &Profile, at: &mut [usize]) {
-        for (l, a) in p.ladders.iter().zip(at.iter_mut()) { if j.skip.contains(&l.id) || *a > l.at && j.lowered.contains(&l.id) { *a = l.at; } }
+        for (l, a) in p.ladders.iter().zip(at.iter_mut()) { if j.skip.contains(&l.id) || *a > l.at && j.lowered.contains(&l.id) && !l.measured() { *a = l.at; } }
     }
 
     fn plan_with_ai(&self, j: Job) {
@@ -555,10 +584,14 @@ impl Core {
             if let Err(e) = tune::keep(&j.game.id, (!r.changes.is_empty()).then_some(r)) { self.notify(e); }
             self.tuning_set(|t| t.rev += 1);
         }
-        if j.last.fps < target * 0.97 && real < -0.04 { known::slower(&j.game.id, ai); return self.slower(&j, shot); }
+        // Two ways through a game are never quite the same, so more has to be missing there.
+        let moving = shot.hard > 0.0 && !(shot.still && j.last.still);
+        if j.last.pace() < target * 0.97 && real < if moving { -0.08 } else { -0.04 } { known::slower(&j.game.id, ai); return self.slower(&j, shot); }
         // Only a list that was really set says something about the estimate.
         let set = auto || !real_ones_all.is_empty() && seen.len() == real_ones_all.len();
-        if planned.abs() > 0.05 && set {
+        // Measured costs need no correction: what is off then is the way through the game.
+        let guessed = self.own_profile(&j).is_none_or(|p| j.asked.iter().any(|a| !p.ladders.iter().any(|l| l.id == a.id && l.measured())));
+        if planned.abs() > 0.05 && set && guessed {
             j.scale = (j.scale * (real / planned).clamp(0.6, 1.5)).clamp(0.3, 2.0);
             known::learn(&j.game.id, j.scale);
             tune::diary(&format!("{}: brought {:+.0}%, expected {:+.0}%", j.game.name, (real.exp() - 1.0) * 100.0, (planned.exp() - 1.0) * 100.0));
@@ -568,6 +601,7 @@ impl Core {
         if j.again && let Some(p) = self.own_profile(&j) { let kept: Vec<String> = j.asked.iter().filter(|a| p.ladders.iter().any(|l| l.id == a.id && l.sure && l.at == a.to)).map(|a| a.id.clone()).collect(); j.skip.retain(|s| !kept.contains(s)); }
         *self.job.lock().unwrap() = Some(j.clone());
         let (round, edits) = { let mut l = self.live.write().unwrap(); let t = &mut l.tune; t.after = Some(shot); (t.round, t.changes.iter().flat_map(|c| c.edits.clone()).collect::<Vec<_>>()) };
+        self.view_fps(&j.game.id, shot.fps);
         let mut notes = vec![];
         if let Some(mut r) = tune::records().remove(&j.game.id) {
             let back = if auto { tune::reverted(Path::new(&r.file), &edits) } else { 0 };
@@ -576,9 +610,11 @@ impl Core {
             let _ = tune::keep(&j.game.id, Some(r));
             self.tuning_set(|t| t.rev += 1);
         }
-        let dips = shot.low1 < target * tune::LOWS * 0.95 && shot.gpu.is_some_and(|g| g >= 90.0);
-        let short = shot.fps < target * 0.97 || dips;
-        let spare = matches!(tune::need(&shot, target), Need::Card(n) if n < 0.75);
+        let dips = !shot.hitches() && shot.low1 < target * tune::LOWS * 0.95 && shot.gpu.is_some_and(|g| g >= 90.0);
+        let short = shot.pace() < target * 0.97 || dips;
+        // With known costs all the speed above the goal goes into the picture, but not back and forth forever.
+        let sure = self.own_profile(&j).is_some_and(|p| tune::solve(&p.ladders, &shot, target, self.goal(), j.scale).is_some());
+        let spare = matches!(tune::need(&shot, target), Need::Card(n) if n < if sure && round < 4 { 0.96 } else { 0.75 });
         // Suggesting the same list again would lead nowhere.
         if by_hand && seen.is_empty() && short {
             return self.tuning_set(|t| { t.stage = Stage::Done; t.note = format!("{:.0} FPS. None of the changes are in the game's settings file yet. Apply them in the game's menu, then tune again. Some games save only when you quit.", shot.fps); });
@@ -592,7 +628,7 @@ impl Core {
         }
         // Measured with these settings, so they are the setup for this goal.
         if let Some(p) = self.own_profile(&j) { let at: Vec<usize> = p.ladders.iter().map(|l| l.at).collect(); self.keep_test(&j, &p, ai, known::Test { shot, at: &at, fps: shot.fps, hz: j.hz, goal: self.goal(), sure: true }); }
-        notes.push(ending(&shot, target, self.own_profile(&j).is_some_and(|p| p.title == "Crimson Desert")));
+        notes.push(ending(&shot, target, self.own_profile(&j).as_ref()));
         self.tuning_set(|t| { t.stage = Stage::Done; t.note = notes.join(" "); });
     }
 
@@ -634,11 +670,19 @@ pub fn basis(t: &Tuning, n: usize) -> String {
 pub const BASIS: &str = "If the menu shows something else, press Apply there and measure again.";
 
 /// How it stands when there is nothing left to change.
-fn ending(s: &Shot, target: f32, crimson: bool) -> String {
+fn ending(s: &Shot, target: f32, p: Option<&Profile>) -> String {
     let lows = s.low1 >= target * tune::LOWS * 0.95;
-    if s.fps >= target * 0.97 { return if lows { format!("Goal reached: {target:.0} FPS with a steady 1% low of {:.0}.", s.low1) } else { format!("Goal of {target:.0} FPS reached. The dips to {:.0} do not come from the graphics settings, but from the processor or from loading.", s.low1) }; }
-    let mut t = format!("Best balance for this PC: {:.0} FPS, 1% low {:.0}. Going lower would cost the good looks and gain little.", s.fps, s.low1);
-    if crimson { t += " For more, try Upscale Mode AMD FSR with its frame generation in the Video settings."; }
+    let hard = if s.hard > 0.0 && !s.still { format!(", {:.0} in the heaviest places", s.hard) } else { String::new() };
+    if s.pace() >= target * 0.97 {
+        let mut t = format!("Goal of {target:.0} FPS reached: {:.0} FPS on average{hard}", s.fps);
+        t += &if lows { format!(", with a steady 1% low of {:.0}.", s.low1) } else { format!(". The dips to {:.0} do not come from the graphics settings, but from the processor or from loading.", s.low1) };
+        if s.still { t += " You hardly moved, so busy places may be slower. Measure again while you run through one."; }
+        return t;
+    }
+    let mut t = format!("Best balance for this PC: {:.0} FPS on average{hard}, 1% low {:.0}. Going lower would cost the good looks and gain little.", s.fps, s.low1);
+    // The usual costs of settings say little about a single game and card.
+    if p.is_some_and(|p| p.ladders.iter().filter(|l| l.measured()).count() < 3) { t += " Learn costs measures what each setting really costs here, and often finds more speed."; }
+    else if p.is_some_and(|p| p.title == "Crimson Desert") { t += " For more, try Upscale Mode AMD FSR with its frame generation in the Video settings."; }
     t
 }
 
@@ -648,7 +692,15 @@ pub fn card(t: &Tuning, key: &str, own: &[&str]) -> Option<Card> {
     let mut c = Card::default();
     match t.stage {
         Stage::Idle => return None,
-        Stage::Measure | Stage::Check => { c.title = format!("Measuring, {:.0} s left", t.left.ceil()); c.note = "Keep playing normally.".into(); c.keys = press("Stop"); }
+        Stage::Measure | Stage::Check => { c.title = format!("Measuring, {:.0} s left", t.left.ceil()); c.note = "Keep moving, also through crowds, water and thick plants.".into(); c.keys = press("Stop"); }
+        Stage::Learn => {
+            c.title = format!("Learning, {} of {}", t.trial.n, t.trial.of);
+            c.rows = vec![[t.trial.place.clone(), t.trial.from.clone(), t.trial.to.clone()]];
+            c.done = vec![t.trial.seen];
+            c.note = if t.trial.seen { "Measuring. Stay in the menu.".into() } else { format!("{} Set this in the game's menu and press Apply. Stay in the menu until the next one is here.", t.note).trim().to_string() };
+            c.keys = press("Stop and make the list");
+            c.more.push((LEARN, "Pass over this one"));
+        }
         Stage::Think => { c.title = if t.ai { "Asking the AI" } else { "Choosing settings" }.into(); }
         Stage::Plan => {
             c.title = if t.done.contains(&true) && t.tips.is_empty() && t.changes.iter().zip(&t.done).all(|(c, d)| *d || c.edits.is_empty()) { "All set" } else { "Set these in the game's menu" }.into();
@@ -660,6 +712,7 @@ pub fn card(t: &Tuning, key: &str, own: &[&str]) -> Option<Card> {
             if !t.read.is_empty() { c.note = format!("{} {} {BASIS}", c.note.trim(), basis(t, 4)).trim().to_string(); }
             c.keys = press("Set, and back in play: measure again");
             if t.auto { c.more.push((RESTART, "Or save first, then Vanta sets this list and restarts the game")); }
+            if !t.read.is_empty() { c.more.push((LEARN, "Or first learn what each setting costs here, about 2 minutes")); }
         }
         // Many games ask first, and nothing goes on until that is answered.
         Stage::Closing => { c.title = "Waiting for the game to close".into(); c.note = "If the game asks, confirm that you want to exit. Vanta then goes on by itself.".into(); }
@@ -673,11 +726,11 @@ pub fn card(t: &Tuning, key: &str, own: &[&str]) -> Option<Card> {
                 c.keys = press("Measure again");
                 if t.auto { c.more.push((BACK, "Save first, then: OLD settings back, with a restart")); }
             } else if t.moved { c.note = format!("{} {}", c.note, basis(t, 4)); c.keys = press("Back in play: measure again"); }
-            else { c.keys = press("Tune again"); }
+            else { c.keys = press("Tune again"); if !t.read.is_empty() { c.more.push((LEARN, "Learn costs: change a few settings one by one, about 2 minutes")); } }
         }
         Stage::Failed => { c.title = "Tuning stopped".into(); c.note = t.note.clone(); c.keys = press("Try again"); }
     }
-    if matches!(t.stage, Stage::Plan | Stage::Again | Stage::Done | Stage::Failed) { c.more.push((HIDE, "Hide this")); }
+    if matches!(t.stage, Stage::Plan | Stage::Again | Stage::Done | Stage::Failed | Stage::Learn) { c.more.push((HIDE, "Hide this")); }
     // Only keys that really belong to Vanta right now are promised.
     c.keys.extend(c.more.iter().filter(|k| own.contains(&k.0)).map(|k| (k.0.to_string(), k.1.to_string())));
     Some(c)
@@ -690,6 +743,7 @@ pub struct Card { pub title: String, pub rows: Vec<[String; 3]>, pub note: Strin
     pub more: Vec<(&'static str, &'static str)> }
 pub const HIDE: &str = "Alt+F6";
 pub const RESTART: &str = "Alt+F5";
+pub const LEARN: &str = "Alt+F3";
 /// A key of its own: on one key, "apply" and "put back" were mixed up.
 pub const BACK: &str = "Alt+Shift+F5";
 

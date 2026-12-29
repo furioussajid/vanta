@@ -75,8 +75,13 @@ pub fn rehearsal() -> Option<(u32, f32)> {
     static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let f = FILE.get_or_init(|| std::env::var_os("VANTA_SNAP").and(std::env::var_os("VANTA_DATA")).and(std::env::var_os("VANTA_FRONT")).map(Into::into)).as_ref()?;
     let t = std::fs::read_to_string(f).ok()?;
-    let (pid, ms) = t.trim().split_once(' ')?;
-    Some((pid.parse().ok()?, ms.parse().ok()?))
+    let mut v = t.split_whitespace();
+    Some((v.next()?.parse().ok()?, v.next()?.parse().ok()?))
+}
+/// How busy the graphics card is said to be in that mode: the third number in the file.
+pub fn rehearsal_card() -> Option<f32> {
+    rehearsal()?;
+    std::fs::read_to_string(std::env::var_os("VANTA_FRONT")?).ok()?.split_whitespace().nth(2)?.parse().ok()
 }
 pub fn foreground_pid() -> u32 {
     if let Some((pid, _)) = rehearsal() { return pid; }

@@ -144,7 +144,7 @@ pub fn run(background: bool) {
                     let mut card = core.card(&own);
                     let now: Vec<_> = card.iter().flat_map(|c| c.more.iter().map(|k| k.0)).collect();
                     if now != wanted {
-                        let id = |k: &str| match k { crate::tuner::HIDE => 6, crate::tuner::BACK => 8, _ => 7 };
+                        let id = |k: &str| match k { crate::tuner::HIDE => 6, crate::tuner::BACK => 8, crate::tuner::LEARN => 9, _ => 7 };
                         for k in own.drain(..) { UnregisterHotKey(null_mut(), id(k)); }
                         own = now.iter().copied().filter(|k| win::parse_hotkey(k).is_some_and(|(m, v)| RegisterHotKey(null_mut(), id(k), m, v) != 0)).collect();
                         wanted = now;
@@ -154,7 +154,7 @@ pub fn run(background: bool) {
                     let (c, l) = (core.cfg.read().unwrap().clone(), core.live.read().unwrap().clone());
                     o.update(&c, &l, v, note, card);
                 },
-                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, 4 => Cmd::Bench, 6 => Cmd::TuneHide, 7 => Cmd::TuneSwap, 8 => Cmd::TuneOld, _ => Cmd::TuneKey }),
+                WM_HOTKEY => core.run(match m.wParam { 1 => Cmd::Overlay, 2 => Cmd::SaveReplay, 3 => Cmd::Help, 4 => Cmd::Bench, 6 => Cmd::TuneHide, 7 => Cmd::TuneSwap, 8 => Cmd::TuneOld, 9 => Cmd::TuneLearn, _ => Cmd::TuneKey }),
                 MSG_CONFIG if m.hwnd.is_null() => { hotkeys(&core, &mut keys); sync_phone(&core, &mut phone); }
                 MSG_QUIT if m.hwnd.is_null() => break,
                 x => { if x == restarted { Shell_NotifyIconW(NIM_ADD, &n); } TranslateMessage(&m); DispatchMessageW(&m); }
