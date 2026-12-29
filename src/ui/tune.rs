@@ -75,7 +75,7 @@ impl App {
             }); }
             Stage::Done => {
                 t.card(ui, |ui| {
-                    t.title(ui, &if s.worse { format!("{} got slower", s.game) } else { format!("{} is tuned", s.game) });
+                    t.title(ui, &if s.worse { format!("{} got slower", s.game) } else if s.moved { "The settings have changed".into() } else { format!("{} is tuned", s.game) });
                     numbers(ui, t, s.before.as_ref(), s.after.as_ref(), s.target);
                     if !s.note.is_empty() { ui.add_space(4.0); ui.label(if s.worse { RichText::new(&s.note).color(WARM) } else { RichText::new(&s.note) }); }
                     if s.worse && s.auto { t.dim(ui, "Save in your game first. Vanta closes it and starts it again."); }

@@ -93,11 +93,23 @@ impl Doc {
         match self.find(group, key) { Some(r) => { self.text.replace_range(r, v); true } None => self.insert(group, key, v) }
     }
     /// Crimson Desert leaves out every quality level that equals its default, so a missing one is added.
-    /// The preset the whole file stands for: "Ultra", or "Default" when each value counts.
+    /// The preset that counts for every quality level without a line of its own: "Ultra", or "Default".
+    /// The game names it for the whole file, or, once there was a mix of values, only for the graphics part.
     fn preset(&self) -> Option<&str> {
-        let i = self.text.find("<EngineOption ")?;
-        let tag = &self.text[i..i + self.text[i..].find('>')?];
-        tag.split_once("::")?.1.split_once(".engineoption\"").map(|x| x.0)
+        let named = |open: &str, end: &str| {
+            let i = self.text.find(open)?;
+            let tag = &self.text[i..i + self.text[i..].find('>')?];
+            tag.split_once("::")?.1.split_once(end).map(|x| x.0)
+        };
+        named("<EngineOptionGraphics ", ".engineoptiongraphics\"").or_else(|| named("<EngineOption ", ".engineoption\""))
+    }
+    /// A graphics part that only names its preset gets room for lines. The game itself writes single values under
+    /// a named preset this way.
+    fn open_graphics(&mut self) {
+        let Some(i) = self.text.find("<EngineOptionGraphics ") else { return };
+        let Some(end) = self.text[i..].find('>').map(|n| i + n).filter(|&e| self.text[..e].ends_with('/')) else { return };
+        let nl = if self.text.contains("\r\n") { "\r\n" } else { "\n" };
+        self.text.replace_range(end - 1..=end, &format!(">{nl}\t\t</EngineOptionGraphics>"));
     }
     /// With a preset such as Ultra the game leaves out all quality levels. This writes them out one by one,
     /// in the form the game itself uses for its own mix of values, so that each can be changed.
@@ -125,6 +137,14 @@ impl Doc {
         true
     }
     fn insert(&mut self, group: &str, key: &str, v: &str) -> bool {
+        if key == RECONSTRUCTION {
+            // Left out by the game while it is off.
+            const VIDEO: &str = "<EngineOptionVideo Name=\"_videoOption\">";
+            let Some(i) = self.text.find(VIDEO).filter(|_| group == "@_value") else { return false };
+            self.text.insert_str(i + VIDEO.len(), &format!("\n\t\t\t<OptionBool Name=\"{key}\" _value=\"{v}\"/>"));
+            return true;
+        }
+        self.open_graphics();
         let Some(attr) = group.strip_prefix('@').filter(|_| key.ends_with("LevelSelect") && !self.text.contains(&format!("Name=\"{key}\""))) else { return false };
         let Some(i) = self.text.find("<EngineOptionGraphics ") else { return false };
         let Some(end) = self.text[i..].find('>').map(|n| i + n).filter(|&e| !self.text[..e].ends_with('/')) else { return false };
@@ -366,9 +386,9 @@ fn crimson(doc: Doc, old: bool) -> Profile {
         let v = ["NVIDIA DLSS 4.0", "NVIDIA DLSS 4.5", "NVIDIA DLSS 4.5 L"];
         l.extend(Ladder::new(&doc, "_upscaleModeSelect", "DLSS version", Model, 0, v.iter().map(|v| step(v, &[("@_value", "_upscaleModeSelect", v)])).collect()).map(|x| Ladder { cost: vec![0.0, 0.18, 0.03], menu: "Video > Upscale Mode", ..x }));
     }
-    // By far the heaviest choice, and left out of the file while it stands at its default.
-    let at = doc.get("@_value", RECONSTRUCTION).map(|v| !same(v, "False"));
-    l.push(Ladder { id: RECONSTRUCTION.into(), name: "Ray Reconstruction".into(), kind: Rays, steps: vec![step("Off", &[("@_value", RECONSTRUCTION, "False")]), step("On", &[("@_value", RECONSTRUCTION, "True")])], at: at.unwrap_or(true) as usize, floor: 0, cost: vec![0.0; 2], sure: at.is_some(),
+    // By far the heaviest choice. The game leaves its line out while it is off.
+    let at = doc.get("@_value", RECONSTRUCTION).is_some_and(|v| !same(v, "False"));
+    l.push(Ladder { id: RECONSTRUCTION.into(), name: "Ray Reconstruction".into(), kind: Rays, steps: vec![step("Off", &[("@_value", RECONSTRUCTION, "False")]), step("On", &[("@_value", RECONSTRUCTION, "True")])], at: at as usize, floor: 0, cost: vec![0.0; 2], sure: true,
         menu: "Video > Ray Reconstruction" });
     let also = vec![("@_selectPreset".into(), "<EngineOptionSave".into(), "Custom".into())];
     Profile { title: "Crimson Desert", ladders: l, limiter: None, cap: None, also, safe: true, menu_upscaler, doc }
@@ -541,7 +561,7 @@ impl Profile {
                 let hold = to.set.iter().map(|(g, k, v)| Edit { group: g.clone(), key: k.clone(), old: v.clone(), new: v.clone() }).collect();
                 return (model && l.kind == Kind::Upscale).then(|| Change { name: l.name.clone(), from: to.label.clone(), to: to.label.clone(), why: "Can change along with the DLSS version".into(), edits: hold, menu: l.menu.into() });
             }
-            Some(Change { name: l.name.clone(), from: if l.sure { l.steps[l.at].label.clone() } else if l.id == RECONSTRUCTION { "Not known".into() } else { "Game default".into() }, to: to.label.clone(), why: reasons.get(&l.id).cloned().unwrap_or_else(|| why(l.kind, a > l.at).into()), edits: self.edits(&to.set), menu: l.menu.into() })
+            Some(Change { name: l.name.clone(), from: if l.sure { l.steps[l.at].label.clone() } else { "Game default".into() }, to: to.label.clone(), why: reasons.get(&l.id).cloned().unwrap_or_else(|| why(l.kind, a > l.at).into()), edits: self.edits(&to.set), menu: l.menu.into() })
         }).collect();
         // In the order of the game's own pages, so nobody goes back and forth.
         all.sort_by_key(|c| (!c.menu.starts_with("Video"), !c.menu.ends_with("Mode")));
@@ -580,7 +600,7 @@ impl Profile {
         let find = |l: &[(String, usize)], id: &str| l.iter().find(|x| x.0 == id).map(|x| x.1);
         // Another DLSS version brings its own sharpness along.
         let model = self.ladders.iter().any(|l| l.kind == Kind::Model && find(asked, &l.id).is_some());
-        self.ladders.iter().filter(|l| l.sure && l.id != RECONSTRUCTION && !(model && l.kind == Kind::Upscale))
+        self.ladders.iter().filter(|l| l.sure && !(model && l.kind == Kind::Upscale))
             .filter(|l| find(was, &l.id).is_some_and(|w| l.at > w) && find(asked, &l.id) != Some(l.at)).map(|l| l.id.clone()).collect()
     }
     /// The same changes with the old values the file has now, so undo brings back what was really there.
@@ -655,7 +675,7 @@ pub fn write(id: &str, file: &Path, edits: &[Edit]) -> Result<(), String> {
 pub fn held(file: &Path, all: &[Change]) -> Vec<bool> {
     let d = Doc::open(file);
     // A line that is gone means a preset or the game's default was picked: Crimson Desert leaves those out.
-    all.iter().map(|c| !c.edits.is_empty() && d.as_ref().is_some_and(|d| c.edits.iter().all(|e| d.get(&e.group, &e.key).map_or_else(|| e.group.starts_with('@') && match d.preset() { Some(p) if NAMED.contains(&p) => p == e.new, _ => !e.old.is_empty() }, |v| same(v, &e.new))))).collect()
+    all.iter().map(|c| !c.edits.is_empty() && d.as_ref().is_some_and(|d| c.edits.iter().all(|e| d.get(&e.group, &e.key).map_or_else(|| e.key == RECONSTRUCTION && e.new == "False" || e.group.starts_with('@') && e.key != RECONSTRUCTION && match d.preset() { Some(p) if NAMED.contains(&p) => p == e.new, _ => !e.old.is_empty() }, |v| same(v, &e.new))))).collect()
 }
 pub fn reverted(file: &Path, edits: &[Edit]) -> usize { Doc::open(file).map_or(0, |d| edits.iter().filter(|e| d.get(&e.group, &e.key).map_or(!e.group.starts_with('@'), |v| !same(v, &e.new))).count()) }
 
@@ -757,7 +777,7 @@ mod tests {
     fn crimson_desert_is_read_and_only_lowered_when_slow() {
         let mut p = crimson(doc("u.xml", CRIMSON.as_bytes()), true);
         // The others have no line of their own, so the game uses its default for them.
-        assert_eq!(p.ladders.iter().filter(|l| l.sure).map(|l| (l.name.as_str(), l.steps[l.at].label.as_str())).collect::<Vec<_>>(), [("Lighting", "Cinematic"), ("Shadows", "Medium"), ("Post effects", "Cinematic"), ("Upscaling", "Balanced"), ("DLSS version", "NVIDIA DLSS 4.5")]);
+        assert_eq!(p.ladders.iter().filter(|l| l.sure).map(|l| (l.name.as_str(), l.steps[l.at].label.as_str())).collect::<Vec<_>>(), [("Lighting", "Cinematic"), ("Shadows", "Medium"), ("Post effects", "Cinematic"), ("Upscaling", "Balanced"), ("DLSS version", "NVIDIA DLSS 4.5"), ("Ray Reconstruction", "Off")]);
         let (at, gain) = choose(&p.ladders, &shot(52.0, Some(99.0)), 75.0, 1.0);
         let g = p.changes(&at, &BTreeMap::new());
         assert_eq!((g[0].menu.as_str(), g[0].to.as_str(), g[1].menu.as_str(), g[1].to.as_str()), ("Video > Upscale Mode", "NVIDIA DLSS 4.0", "Video > Upscale Resolution", "Performance"));
@@ -803,6 +823,34 @@ mod tests {
         let mut d = doc("w.xml", b"<A>\n<EngineOptionGraphics Name=\"g\" T=\"x\">\n</EngineOptionGraphics>\n</A>");
         let old = d.text.clone();
         assert!(d.set("@_select", "_waterQualityLevelSelect", "Low") && d.drop_line("_waterQualityLevelSelect") && d.text == old);
+    }
+    /// Taken from the game itself: Ultra picked after a mix of values, then Ray Reconstruction turned on.
+    #[test]
+    fn a_preset_for_the_graphics_part_alone_is_read() {
+        let head = "<EngineOptionSave ReflectObjectXMLDataVersion=\"9\" _selectPreset=\"Custom\">\n\t<EngineOption Name=\"_option\" Template=\"/OS_M_Windows::Default.engineoption\">\n\t\t<EngineOptionVideo Name=\"_videoOption\">";
+        let mid = "\n\t\t</EngineOptionVideo>\n\t\t<EngineOptionResolution Name=\"_resolutionOption\">\n\t\t</EngineOptionResolution>\n\t\t<EngineOptionGraphics Name=\"_graphicsOption\" Template=\"/OS_M_Windows::Ultra.engineoptiongraphics\"";
+        let tail = "\n\t</EngineOption>\n</EngineOptionSave>\n";
+        let off = format!("{head}{mid}/>{tail}");
+        let on = format!("{head}\n\t\t\t<OptionBool Name=\"_enableRayReconstruction\" _value=\"True\"/>{mid}>\n\t\t\t<EnumSelectQualityLevel Name=\"_lightingQualityLevelSelect\" _select=\"Maximum\"/>\n\t\t</EngineOptionGraphics>{tail}");
+        let (p, q) = (crimson(doc("g1.xml", off.as_bytes()), true), crimson(doc("g2.xml", on.as_bytes()), true));
+        let level = |p: &Profile, n: &str| p.ladders.iter().find(|l| l.name == n && l.sure).map(|l| l.steps[l.at].label.clone()).unwrap();
+        assert_eq!(["Lighting", "Shadows", "Ray Reconstruction"].map(|n| level(&p, n)), ["Ultra", "Ultra", "Off"]);
+        assert_eq!(["Lighting", "Shadows", "Ray Reconstruction"].map(|n| level(&q, n)), ["Maximum", "Ultra", "On"]);
+        // Every listed change can be written, and nothing is said about what is already off.
+        let (at, _) = choose(&p.ladders, &shot(54.0, Some(98.0)), 74.0, 1.0);
+        let c = p.changes(&at, &BTreeMap::new());
+        assert!(c.len() >= 3 && c.iter().all(|c| !c.edits.is_empty() && c.name != "Ray Reconstruction"), "{c:?}");
+        let mut d = p.doc.clone();
+        for e in c.iter().flat_map(|c| &c.edits) { assert!(d.set(&e.group, &e.key, &e.new)); }
+        let r = crimson(d.clone(), true);
+        for (l, a) in p.ladders.iter().zip(&at) { assert_eq!(level(&r, &l.name), l.steps[*a].label, "{}", l.name); }
+        // The lines go away again, and a line the game has dropped can come back.
+        for e in c.iter().flat_map(|c| &c.edits) { assert!(d.drop_line(&e.key)); }
+        assert!(crimson(d.clone(), true).ladders.iter().zip(&p.ladders).all(|(a, b)| a.at == b.at));
+        assert!(d.set("@_value", RECONSTRUCTION, "True") && level(&crimson(d, true), "Ray Reconstruction") == "On");
+        // Noticed when it was picked after the list was made.
+        let mix = crimson(doc("g3.xml", CRIMSON.replace("Cinematic", "Medium").as_bytes()), true);
+        assert!(p.raised(&mix.places(), &[]).contains(&"_lightingQualityLevelSelect".to_string()) && q.raised(&p.places(), &[]).contains(&RECONSTRUCTION.to_string()));
     }
     #[test]
     fn a_file_held_for_a_moment_is_still_saved() {
