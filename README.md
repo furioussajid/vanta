@@ -12,7 +12,7 @@ It waits in the tray and uses next to nothing while it does: about 3 MB of memor
 - **Your games together.** Finds games from Steam, Epic, GOG Galaxy and others, and takes any game you add by hand. Artwork is fetched for you.
 - **A page for every game.** Description, pictures, trailers, critic score, average play time, price and your own play time.
 - **FPS history and stutters.** Each game shows its FPS over time, with a mark where the graphics driver, the game or its settings changed. For every stutter Vanta notes what was going on, such as another program using the processor or full video memory.
-- **Graphics setups.** Save the graphics settings of a known game under a name and switch between them with one button.
+- **Graphics setups.** Pick a ready-made setup for your screen's speed, for the highest FPS or for the best picture. Vanta works them out from your own measured FPS. Change any value, type an FPS goal, save your own setups, or ask Gemini for an AI preset. In games whose settings file Vanta does not know, the AI lists what to set in the menu.
 - **Save backups.** Copies a game's saves when it closes, keeps the last few and puts one back when you ask.
 - **Storage.** See how much room every game takes on each drive, and uninstall what you no longer play.
 - **Controller.** Move through Vanta with an Xbox controller and feel a short vibration when gaming mode turns on or a replay is saved.
@@ -92,7 +92,7 @@ The one-time setup adds a small helper that uses about 5 MB. Vanta takes about 1
 
 ## Privacy
 
-Settings, reports, clips and copies of your saves stay on your PC. Vanta has no ads and no usage tracking. It asks GitHub once a day for the newest version number, which you can turn off. It contacts game stores and Wikipedia for artwork and facts, and an AI service only when you ask something. Tune with AI sends the game's name, its graphics settings, your FPS and the names of your graphics card and processor to Google, and looks up guides on Steam. If you create an account, your user name, e-mail, play times and a copy of your settings are kept in Google Firebase, readable only by you and the project's owner. You can delete the account in Vanta.
+Settings, reports, clips and copies of your saves stay on your PC. Vanta has no ads and no usage tracking. It asks GitHub once a day for the newest version number, which you can turn off. It contacts game stores and Wikipedia for artwork and facts, and an AI service only when you ask something. Tune with AI and Ask AI on a game's page send the game's name, its graphics settings, your FPS and the names of your graphics card and processor to Google, and look up guides on Steam. If you create an account, your user name, e-mail, play times and a copy of your settings are kept in Google Firebase, readable only by you and the project's owner. You can delete the account in Vanta.
 
 ## Build it yourself
 

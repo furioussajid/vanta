@@ -126,6 +126,8 @@ pub struct Config {
     /// Copy a game's saves when it closes, and how many copies to keep.
     pub save_backup: bool,
     pub save_copies: u32,
+    /// Names the user gave to the computers of the account, by id.
+    pub computer_names: std::collections::BTreeMap<String, String>,
     /// Save folders chosen by hand, by game id.
     pub save_dirs: std::collections::BTreeMap<String, String>,
     pub alerts: bool,
@@ -191,7 +193,7 @@ impl Default for Config {
         Self {
             theme: ThemeKind::Neon, accent: [0, 229, 255], font: FontKind::Mix, anti_cheat: AntiCheat::Auto, auto_detect: true, autostart: false,
             set_power: true, set_game_mode: true, disable_dvr: true, close_apps: true, apps: vec![], reopen: true, reopen_as: ReopenAs::Minimized, auto_off: true, services: vec![], sound: true, volume: 1.0, motion: true, last_game: String::new(), net_tune: true,
-            backdrop: Backdrop::Off, backdrop_strength: 0.6, ui_scale: 1.0, home_numbers: true, notices: true, quit_on_close: false, art_web: true, save_reports: true, save_backup: true, save_copies: 5, save_dirs: Default::default(), alerts: true, overlay_hide: vec![],
+            backdrop: Backdrop::Off, backdrop_strength: 0.6, ui_scale: 1.0, home_numbers: true, notices: true, quit_on_close: false, art_web: true, save_reports: true, save_backup: true, save_copies: 5, save_dirs: Default::default(), computer_names: Default::default(), alerts: true, overlay_hide: vec![],
             overlay_auto: false, overlay_style: OverlayStyle::Full, overlay_engine: OverlayEngine::Auto, overlay_corner: Corner::TopLeft,
             overlay_opacity: 0.8, overlay_scale: 1.0, overlay_in_clips: false, cpu_alert: 90.0, gpu_alert: 84.0,
             replay: true, replay_secs: 30, replay_fps: 60, replay_quality: 24, replay_mic: true, clips_dir: videos.to_string_lossy().into(),
@@ -210,7 +212,7 @@ impl Default for Config {
 pub const OVERLAY_ITEMS: &[&str] = &["1% low", "Frame graph", "CPU", "GPU", "RAM", "VRAM", "Delay", "Ping", "Limit"];
 
 /// Settings that only make sense on the computer they were made on.
-const LOCAL: &[&str] = &["phone_token", "phone_port", "gemini_key", "last_game", "clips_dir", "pinned", "manual_games", "removed_games", "starts", "own_times", "save_dirs", "launchers", "own_launchers", "autostart"];
+const LOCAL: &[&str] = &["phone_token", "phone_port", "gemini_key", "last_game", "clips_dir", "pinned", "manual_games", "removed_games", "starts", "own_times", "save_dirs", "computer_names", "launchers", "own_launchers", "autostart"];
 impl Config {
     pub fn shows(&self, item: &str) -> bool { !self.overlay_hide.iter().any(|x| x == item) }
     pub fn region(&self) -> String {
@@ -224,7 +226,7 @@ impl Config {
     /// Default settings, keeping what the user added: games, apps, keys and folders.
     pub fn reset(&self) -> Self {
         let c = self.clone();
-        Self { apps: c.apps, services: c.services, last_game: c.last_game, clips_dir: c.clips_dir, phone: c.phone, phone_port: c.phone_port, phone_token: c.phone_token, pinned: c.pinned, manual_games: c.manual_games, removed_games: c.removed_games, starts: c.starts, own_times: c.own_times, save_dirs: c.save_dirs, price_region: c.price_region, launchers: c.launchers, own_launchers: c.own_launchers, gemini_key: c.gemini_key, gemini_model: c.gemini_model, autostart: c.autostart, ..Self::default() }
+        Self { apps: c.apps, services: c.services, last_game: c.last_game, clips_dir: c.clips_dir, phone: c.phone, phone_port: c.phone_port, phone_token: c.phone_token, pinned: c.pinned, manual_games: c.manual_games, removed_games: c.removed_games, starts: c.starts, own_times: c.own_times, save_dirs: c.save_dirs, computer_names: c.computer_names, price_region: c.price_region, launchers: c.launchers, own_launchers: c.own_launchers, gemini_key: c.gemini_key, gemini_model: c.gemini_model, autostart: c.autostart, ..Self::default() }
     }
     /// The settings another computer can use. Secrets, folders and games stay behind.
     pub fn portable(&self) -> serde_json::Value {

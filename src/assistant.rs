@@ -27,7 +27,8 @@ pub fn ask(cfg: &Config, game: Option<&str>, question: &str, shot: Option<&[u8]>
 }
 
 /// Asks for graphics settings. Returns the answer and the pages it came from.
-pub fn research(cfg: &Config, question: &str) -> Result<(String, Vec<(String, String)>), String> {
+/// `secs` is how long each model may think.
+pub fn research(cfg: &Config, question: &str, secs: u64) -> Result<(String, Vec<(String, String)>), String> {
     let mut body = json!({ "contents": [{ "role": "user", "parts": [{ "text": question }] }], "tools": [{ "google_search": {} }] });
     // Google lets only keys with billing search the web. Others are turned away at once, and the guides Vanta read stand in.
     if let Ok(mut r) = agent(45).post(address(&cfg.gemini_model)).header("x-goog-api-key", &key(cfg)?).send_json(&body) && r.status() == 200 {
@@ -40,7 +41,7 @@ pub fn research(cfg: &Config, question: &str) -> Result<(String, Vec<(String, St
     body.as_object_mut().unwrap().remove("tools");
     body["generationConfig"] = json!({ "responseMimeType": "application/json" });
     // An overloaded model may not answer at all. The next one usually does within seconds.
-    talk(cfg, &body, 20).map(|t| (t, vec![]))
+    talk(cfg, &body, secs).map(|t| (t, vec![]))
 }
 
 fn talk(cfg: &Config, body: &Value, secs: u64) -> Result<String, String> {
@@ -48,7 +49,7 @@ fn talk(cfg: &Config, body: &Value, secs: u64) -> Result<String, String> {
     let mut last = Err(BUSY.to_string());
     for (i, model) in std::iter::once(cfg.gemini_model.as_str()).chain(BACKUPS.iter().copied().filter(|m| *m != cfg.gemini_model)).enumerate() {
         let sent = agent(secs).post(address(model)).header("x-goog-api-key", &key).send_json(body);
-        let mut r = match sent { Ok(r) => r, Err(e) => { if i == 0 { last = Err(format!("Could not reach Gemini: {e}")); } continue; } };
+        let mut r = match sent { Ok(r) => r, Err(ureq::Error::Timeout(_)) => { if i == 0 { last = Err("Gemini took too long to answer. Try again, or choose a faster model on the AI help page.".into()); } continue; } Err(e) => { if i == 0 { last = Err(format!("Could not reach Gemini: {e}")); } continue; } };
         let status = r.status().as_u16();
         let v: Value = r.body_mut().read_json().unwrap_or_default();
         // A busy or used-up model says nothing about the others. A retired backup is skipped.
@@ -56,6 +57,29 @@ fn talk(cfg: &Config, body: &Value, secs: u64) -> Result<String, String> {
         return parse(status, &v);
     }
     last
+}
+
+/// Shown until Google's own list is there.
+pub const COMMON: &[(&str, &str)] = &[("gemini-flash-latest", "Gemini Flash Latest"), ("gemini-flash-lite-latest", "Gemini Flash-Lite Latest"), ("gemini-pro-latest", "Gemini Pro Latest")];
+/// The models this key may use for answers in text, as name and title, the ones that stay up to date first.
+pub fn models(cfg: &Config) -> Result<Vec<(String, String)>, String> {
+    let mut r = agent(15).get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000").header("x-goog-api-key", &key(cfg)?).call().map_err(|e| format!("Could not reach Gemini: {e}"))?;
+    let status = r.status().as_u16();
+    let v: Value = r.body_mut().read_json().unwrap_or_default();
+    if status != 200 { return Err(parse(status, &v).err().unwrap_or_default()); }
+    Ok(listed(&v))
+}
+fn listed(v: &Value) -> Vec<(String, String)> {
+    let mut l: Vec<(String, String)> = v["models"].as_array().into_iter().flatten().filter_map(|m| {
+        let id = m["name"].as_str()?.strip_prefix("models/")?;
+        let text = m["supportedGenerationMethods"].as_array()?.iter().any(|x| x == "generateContent");
+        // Models for pictures, speech and robots do not answer questions like these.
+        let other = ["image", "tts", "audio", "live", "embedding", "robotics", "computer-use", "customtools", "transcribe", "banana", "omni"].iter().any(|w| id.contains(w));
+        (text && !other && id.starts_with("gemini-") && (id.contains("flash") || id.contains("pro"))).then(|| (id.to_string(), m["displayName"].as_str().unwrap_or(id).to_string()))
+    }).collect();
+    l.sort_by(|a, b| b.0.ends_with("-latest").cmp(&a.0.ends_with("-latest")).then(b.0.cmp(&a.0)));
+    l.dedup_by(|a, b| a.0 == b.0);
+    l
 }
 
 /// Tried in order when the chosen model is overloaded or its free limit is used up.
@@ -81,6 +105,16 @@ mod tests {
         assert!(parse(429, &json!({})).unwrap_err().contains("limit"));
         assert!(parse(503, &json!({})).unwrap_err().contains("overloaded"));
     }
+    #[test]
+    fn lists_only_models_that_answer() {
+        let m = |n: &str, how: &str| json!({ "name": format!("models/{n}"), "displayName": n.to_uppercase(), "supportedGenerationMethods": [how] });
+        let v = json!({ "models": [m("gemini-9-flash", "generateContent"), m("gemini-9-flash-image", "generateContent"), m("gemini-embedding-1", "embedContent"), m("gemma-9", "generateContent"), m("gemini-flash-latest", "generateContent")] });
+        assert_eq!(listed(&v).iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["gemini-flash-latest", "gemini-9-flash"]);
+    }
+    /// Only lists names: cargo test real_models -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_models_are_listed() { for m in models(&crate::config::load("config.json").unwrap()).unwrap() { println!("{:<44} {}", m.0, m.1); } }
     /// Uses the key saved in Vanta: cargo test real_gemini -- --ignored --nocapture
     #[test]
     #[ignore]

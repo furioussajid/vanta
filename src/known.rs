@@ -1,6 +1,6 @@
 //! What Vanta remembers about tuning a game: how much its settings really bring on this PC,
 //! whether an update changed the settings file, and the setups the user saved.
-use crate::{config, history, trend, tune::{self, Change, Edit, Profile, Shot}};
+use crate::{config, history, library::Game, trend, tune::{self, Change, Edit, Profile, Shot}};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -17,8 +17,17 @@ pub struct Known {
     told: String,
     /// Measured gain as a share of the expected one.
     pub scale: f32, pub rounds: u32,
+    /// A session and the settings it was played with. Ready-made setups are worked out from it.
+    pub base: Option<Base>,
+    /// Settings when the running session began.
+    start: Vec<(String, String)>,
 }
-impl Default for Known { fn default() -> Self { Self { app: String::new(), exe: String::new(), build: String::new(), keys: vec![], form: String::new(), told: String::new(), scale: 1.0, rounds: 0 } } }
+/// Speed of the game with known settings, given as id and value.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Base { pub shot: Shot, pub at: Vec<(String, String)>, pub when: i64 }
+impl Base { pub fn places(&self, p: &Profile) -> Vec<usize> { p.ladders.iter().map(|l| self.at.iter().find(|a| a.0 == l.id).and_then(|a| l.steps.iter().position(|s| s.label == a.1)).unwrap_or(l.at)).collect() } }
+impl Default for Known { fn default() -> Self { Self { app: String::new(), exe: String::new(), build: String::new(), keys: vec![], form: String::new(), told: String::new(), scale: 1.0, rounds: 0, base: None, start: vec![] } } }
 
 /// Result of looking at the settings file after an update.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -71,13 +80,34 @@ pub fn state(id: &str, p: &Profile) -> Check { match get(id) { Some(mut k) if !k
 pub fn learn(id: &str, scale: f32) { change(id, |k| { k.scale = scale.clamp(0.3, 2.0); k.rounds += 1; }); }
 pub fn scale(id: &str) -> Option<f32> { get(id).filter(|k| k.rounds > 0).map(|k| k.scale) }
 
+fn told(p: &Profile) -> Vec<(String, String)> { p.ladders.iter().map(|l| (l.id.clone(), l.steps[l.at].label.clone())).collect() }
+pub fn begin(id: &str, p: &Profile) { change(id, |k| k.start = told(p)); }
+/// Keeps the speed of a session, if its settings stayed the same from start to end.
+pub fn ended(id: &str, p: &Profile, shot: Shot) { change(id, |k| if std::mem::take(&mut k.start) == told(p) && shot.fps > 0.0 { k.base = Some(Base { shot, at: told(p), when: history::now() }); }); }
+pub fn measured(id: &str, p: &Profile, shot: Shot) { change(id, |k| k.base = Some(Base { shot, at: told(p), when: history::now() })); }
+/// The best known session. Reports from before count, if the settings file has not changed since.
+pub fn base(g: &Game, p: &Profile) -> Option<Base> {
+    get(&g.id).and_then(|k| k.base).or_else(|| {
+        let r = crate::analysis::load_reports().into_iter().find(|r| !r.benchmark && r.fps > 0.0 && r.secs >= 120.0 && r.game == g.name)?;
+        let when = history::local(&r.when)?;
+        // Many games write the file once more while they close.
+        (tune::saved(&p.doc.path) <= when + r.secs as i64 + 120).then(|| Base { shot: Shot::from(&r), at: told(p), when })
+    })
+}
+
 // ---- setups ----------------------------------------------------------------
 /// The graphics settings of a game under a name.
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Setup { pub name: String, pub when: i64, pub shot: Option<Shot>, /// Id, name and value of each setting.
     pub values: Vec<(String, String, String)>, /// Group, key and value as the file has them, for files that list everything.
-    pub raw: Vec<(String, String, String)> }
+    pub raw: Vec<(String, String, String)>,
+    /// Made by an AI, with its reasons by id, what to set in the game's own menu, and the pages it read.
+    pub ai: bool, pub why: Vec<(String, String)>, pub tips: Vec<tune::Tip>, pub sources: Vec<(String, String)>,
+    /// The FPS it aims for, 0 for none.
+    pub fps: f32 }
+/// Setups made by an AI start with this.
+pub const AI: &str = "AI preset";
 const SETUPS: &str = "setups.json";
 pub fn setups(id: &str) -> Vec<Setup> { config::load::<BTreeMap<String, Vec<Setup>>>(SETUPS).unwrap_or_default().remove(id).unwrap_or_default() }
 fn edit(id: &str, f: impl FnOnce(&mut Vec<Setup>)) -> Result<(), String> {
@@ -91,14 +121,17 @@ fn edit(id: &str, f: impl FnOnce(&mut Vec<Setup>)) -> Result<(), String> {
 pub fn save(id: &str, name: &str, p: &Profile, shot: Option<Shot>) -> Result<(), String> {
     let name: String = name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
     if name.is_empty() { return Err("Give the setup a name.".into()); }
-    let s = Setup { when: history::now(), shot, values: p.values(), raw: p.raw(), name };
+    let s = Setup { when: history::now(), shot, values: p.values(), raw: p.raw(), name, ..Default::default() };
     if s.values.is_empty() { return Err("The settings file says nothing Vanta can save.".into()); }
+    put(id, s)
+}
+pub fn put(id: &str, s: Setup) -> Result<(), String> {
     edit(id, |v| match v.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&s.name)) { Some(x) => *x = s, None => v.push(s) })
 }
 pub fn delete(id: &str, name: &str) -> Result<(), String> { edit(id, |v| v.retain(|s| s.name != name)) }
 impl Setup {
     /// Where each setting has to go. A value the game no longer has stays as it is.
-    fn places(&self, p: &Profile) -> Vec<usize> { p.ladders.iter().map(|l| self.values.iter().find(|v| v.0 == l.id).and_then(|v| l.steps.iter().position(|s| s.label == v.2)).unwrap_or(l.at)).collect() }
+    pub fn places(&self, p: &Profile) -> Vec<usize> { p.ladders.iter().map(|l| self.values.iter().find(|v| v.0 == l.id).and_then(|v| l.steps.iter().position(|s| s.label == v.2)).unwrap_or(l.at)).collect() }
     pub fn changes(&self, p: &Profile) -> Vec<Change> {
         let mut all: Vec<Change> = p.changes(&self.places(p), &BTreeMap::new()).into_iter().filter(|c| c.from != c.to && !c.edits.is_empty()).collect();
         // Settings without steps, such as one that was off when the setup was saved.
@@ -107,7 +140,6 @@ impl Setup {
         if !rest.is_empty() { all.push(Change { name: "Other graphics settings".into(), from: format!("{} differ", rest.len()), to: "As saved".into(), edits: rest, ..Default::default() }); }
         all
     }
-    pub fn text(&self, n: usize) -> String { tune::read_text(&self.values.iter().map(|v| (v.1.clone(), v.2.clone())).collect::<Vec<_>>(), n) }
 }
 
 #[cfg(test)]

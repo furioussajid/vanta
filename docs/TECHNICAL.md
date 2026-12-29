@@ -69,6 +69,9 @@ The window does not use OpenGL or any other graphics card drawing, because those
 - `src/trend.rs` adds a line to `fps.json` after every session of a minute or more, with the driver version and a mark of the game's program file. Differences between two sessions become marks in the graph.
 - `src/hitch.rs` watches frames while the game is in front. A frame counts as a stutter when it takes more than 25 ms and 2.5 times the usual. Once a second it asks Windows what each program used, and names the most likely cause. It is a likely cause, not a proof.
 - `src/known.rs` keeps `known.json` (the measured share of the expected gain per game, and which settings the file had) and `setups.json`. After a game update, missing settings are reported. If the file has another form or lost a third of the settings, Vanta no longer writes to it until the file fits again or a new version of Vanta looks at it.
+- Ready-made setups (`Goal` and `ready` in `src/tune.rs`) start from the best picture and take away what costs the most for the least until the goal is met; `refill` puts spare speed back into the picture. `known::base` holds the session they are worked out from: its speed, and its settings if they were the same at its start and end. Without one, the setups are a first guess.
+- `ai_setup` in `src/tuner.rs` asks Gemini for a whole list. Only values from the ladders count. A list that misses the goal by far is lowered, and one that is much faster than the goal is raised, with the reason shown on the setting.
+- Hidden tests (`VANTA_SNAP`) can start only the stand-in `VantaDummy.exe`.
 - `src/saves.rs` finds save folders by known games, by the rules of Unreal, Unity and Steam, and by name. The folder chosen on the game's page comes first. Copies are in `%APPDATA%\Vanta\saves`, up to 300 MB each. Before a copy is put back, the present saves are copied too.
 
 ## Tuning

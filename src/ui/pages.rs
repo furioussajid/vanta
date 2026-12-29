@@ -7,6 +7,10 @@ fn n(v: Option<f32>, unit: &str) -> String { v.map_or("--".into(), |v| format!("
 fn fps(v: f32) -> String { if v > 0.0 { format!("{v:.0}") } else { "--".into() } }
 fn time(s: f32) -> String { let s = s as u32; if s >= 3600 { format!("{} h {} min", s / 3600, s / 60 % 60) } else if s >= 60 { format!("{} min", s / 60) } else { format!("{s} s") } }
 
+/// Models Google offers, fetched in the background.
+#[derive(Default)]
+pub struct Models { asked: bool, list: std::sync::Arc<std::sync::Mutex<Option<Result<Vec<(String, String)>, String>>>> }
+
 impl App {
     pub fn page(&mut self, ui: &mut Ui, t: &Skin, d: &Data) {
         match self.page {
@@ -851,12 +855,34 @@ impl App {
         });
         self.changed(hit);
     }
+    /// The Gemini models this key may use. Asked for once, when the list is first shown.
+    fn gemini_models(&mut self, ui: &mut Ui, t: &Skin) -> bool {
+        if !self.models.asked {
+            self.models.asked = true;
+            let (cfg, to, ctx) = (self.cfg.clone(), self.models.list.clone(), ui.ctx().clone());
+            std::thread::spawn(move || { *to.lock().unwrap() = Some(crate::assistant::models(&cfg)); ctx.request_repaint(); });
+        }
+        let got = self.models.list.lock().unwrap().clone();
+        let mut list = got.clone().and_then(Result::ok).filter(|l| !l.is_empty()).unwrap_or_else(|| crate::assistant::COMMON.iter().map(|m| (m.0.to_string(), m.1.to_string())).collect());
+        let now = self.cfg.gemini_model.clone();
+        if !list.iter().any(|m| m.0 == now) { list.insert(0, (now.clone(), now.clone())); }
+        let mut hit = false;
+        ui.horizontal(|ui| {
+            cell(ui, 130.0, "Gemini model");
+            let title = list.iter().find(|m| m.0 == now).map_or(now.clone(), |m| m.1.clone());
+            ComboBox::from_id_salt("gemini").width(300.0).height(420.0).selected_text(title).show_ui(ui, |ui| for (id, n) in &list { hit |= ui.selectable_value(&mut self.cfg.gemini_model, id.clone(), n).on_hover_text(id).changed(); });
+            if ui.button("Remove my key").clicked() { self.cmd(Cmd::SetKey { key: String::new() }); }
+        });
+        t.dim(ui, match got { None => "Fetching the list from Google".to_string(), Some(Err(e)) => format!("The full list could not be fetched. {e}"), Some(Ok(_)) => "Flash answers fast and has the largest free limit. Pro thinks longer and may need a paid key. If a model is busy, Vanta tries another.".into() });
+        hit
+    }
     fn answers(&mut self, ui: &mut Ui, t: &Skin) {
         t.section(ui, "AI answers", "", |ui| {
-            let mut h = toggle(ui, t, &mut self.cfg.hints_only, "Hints only", "Nudges you forward without giving away the answer.");
+            let on = self.cfg.hints_only;
+            let mut h = toggle(ui, t, &mut self.cfg.hints_only, "Hints only", if on { "When you are stuck and ask Gemini, it gives a small nudge, such as \"look behind the waterfall\", and keeps the solution to itself." } else { "Off: when you are stuck and ask Gemini, it tells you the solution step by step. On: only a small nudge." });
             h |= toggle(ui, t, &mut self.cfg.send_screenshot, "Offer a screenshot in the panel", "You can untick it before sending.");
             if !self.cfg.gemini_key.is_empty() {
-                ui.horizontal(|ui| { cell(ui, 130.0, "Gemini model"); h |= field(ui, TextEdit::singleline(&mut self.cfg.gemini_model).desired_width(200.0)).changed(); if ui.button("Remove my key").clicked() { self.cmd(Cmd::SetKey { key: String::new() }); } });
+                h |= self.gemini_models(ui, t);
             }
             self.changed(h);
         });

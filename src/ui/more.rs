@@ -1,16 +1,24 @@
 //! The lower part of a game's page: FPS over time, saved graphics setups and copies of its saves.
 use super::{App, Data, look::*, storage::size_text};
-use crate::{config::{AntiCheat, Config}, core::Cmd, history::{date_text, day_text}, hitch, known::{self, Setup}, library::Game, saves::{self, Copy}, sensors, trend::{self, Point}, tune, win};
+use crate::{config::{AntiCheat, Config}, core::Cmd, history::{date_text, day_text}, hitch, known::{self, Setup}, library::Game, saves::{self, Copy}, sensors, trend::{self, Point}, tune::{self, Goal, Profile, Shot}, win};
 use egui::*;
 use std::{path::PathBuf, sync::{Arc, Mutex}, thread, time::{Duration, Instant}};
 
 /// What is read from the disk for one game, away from the drawing.
 #[derive(Clone, Default)]
-struct Found { setups: Vec<Setup>, /// What the file says now. None: Vanta does not know the file.
-    now: Option<Vec<(String, String)>>, used: Option<String>, warn: Option<String>, /// Vanta may not write to the file, or the game has protection.
+struct Found { setups: Vec<Setup>, /// The settings file. None: Vanta does not know it or leaves it alone.
+    profile: Option<Arc<Profile>>, /// A measured session: speed, places of its settings, and when.
+    base: Option<(Shot, Vec<usize>, i64)>, scale: f32, hz: f32, used: Option<String>, warn: Option<String>, /// Vanta may not write to the file, or the game has protection.
     stop: bool, protected: bool, saves: Option<PathBuf>, copies: Vec<Copy>, points: Vec<Point> }
 #[derive(Default)]
-pub struct Shown { id: String, at: Option<Instant>, busy: Arc<Mutex<bool>>, found: Arc<Mutex<Option<Found>>>, name: String, dir: Option<String>, ask: Option<String> }
+pub struct Shown { id: String, looked: Option<Instant>, busy: Arc<Mutex<bool>>, found: Arc<Mutex<Option<Found>>>, name: String, dir: Option<String>, ask: Option<String>,
+    /// The chosen setup, the places it shows, and the typed goal.
+    pick: Pick, at: Option<Vec<usize>>, fps: String,
+    /// A question to the AI is on its way: its text, when it was asked, and whether Vanta has begun on it.
+    wish: String, asked: bool, since: i64, seen: bool, ended: Option<Instant> }
+#[derive(Clone, PartialEq)]
+enum Pick { Goal(Goal), Own, Saved(String) }
+impl Default for Pick { fn default() -> Self { Self::Goal(Goal::Screen) } }
 
 fn look(g: &Game, cfg: &Config, protected: bool) -> Found {
     let exe = known::get(&g.id).map(|k| k.exe).filter(|e| !e.is_empty()).unwrap_or(g.exe.clone());
@@ -19,7 +27,7 @@ fn look(g: &Game, cfg: &Config, protected: bool) -> Found {
     let check = p.as_ref().map(|p| known::state(&g.id, p)).unwrap_or_default();
     Found {
         used: p.as_ref().and_then(|p| setups.iter().find(|s| s.changes(p).is_empty()).map(|s| s.name.clone())),
-        warn: check.text(), stop: check.stop, protected, now: p.map(|p| p.reading()), setups,
+        warn: check.text(), stop: check.stop, protected, base: p.as_ref().and_then(|p| known::base(g, p).map(|b| (b.shot, b.places(p), b.when))), scale: known::scale(&g.id).unwrap_or(1.0), hz: win::screen_hz(0), profile: p.map(Arc::new), setups,
         saves: saves::find(g, &exe, cfg), copies: saves::list(&g.id), points: trend::of(&trend::all(), g),
     }
 }
@@ -33,8 +41,8 @@ impl Shown {
     /// Reads again every few seconds while the page is open.
     fn refresh(&mut self, ctx: &Context, g: &Game, cfg: &Config) -> Option<Found> {
         if self.id != g.id { *self = Self { id: g.id.clone(), ..Default::default() }; }
-        if self.at.is_none_or(|a| a.elapsed() > Duration::from_secs(4)) && !*self.busy.lock().unwrap() {
-            self.at = Some(Instant::now());
+        if self.looked.is_none_or(|a| a.elapsed() > Duration::from_secs(4)) && !*self.busy.lock().unwrap() {
+            self.looked = Some(Instant::now());
             *self.busy.lock().unwrap() = true;
             let (busy, found, g, cfg, ctx) = (self.busy.clone(), self.found.clone(), g.clone(), cfg.clone(), ctx.clone());
             thread::spawn(move || {
@@ -48,7 +56,7 @@ impl Shown {
         }
         self.found.lock().unwrap().clone()
     }
-    fn again(&mut self) { self.at = Some(Instant::now() - Duration::from_millis(3200)); }
+    fn again(&mut self) { self.looked = Some(Instant::now() - Duration::from_millis(3200)); }
 }
 
 impl App {
@@ -76,35 +84,133 @@ impl App {
         });
     }
 
+    /// Ready-made, saved and AI setups in one menu. Below it stands what the chosen one would set, and each value can be changed.
     fn setups(&mut self, ui: &mut Ui, t: &Skin, d: &Data, g: &Game, f: &Found, s: &mut Shown) {
-        let Some(now) = &f.now else { return };
+        let asking = d.live.asking == g.id;
+        // A new answer is shown as soon as it is there. Without one, the reason was in a message.
+        if s.asked {
+            if asking { s.ended = None; s.seen = true; }
+            else if let Some(n) = f.setups.iter().filter(|x| x.ai && x.when >= s.since).max_by_key(|x| x.when) { (s.asked, s.pick, s.at) = (false, Pick::Saved(n.name.clone()), None); }
+            else if s.seen || s.since + 8 < crate::history::now() { if s.ended.get_or_insert_with(Instant::now).elapsed().as_secs() > 4 { s.asked = false; } }
+        }
         let playing = d.live.game.as_ref() == Some(&g.name);
-        t.section(ui, "Graphics setups", "Save the settings you like and switch between them.", |ui| {
+        let help = if f.profile.is_some() { "Pick a ready-made setup, ask an AI for one, or change the values yourself." } else { "Vanta does not write to this game's settings. An AI can still list the best values for its menu." };
+        t.section(ui, "Graphics setups", help, |ui| {
             if let Some(w) = &f.warn { ui.label(RichText::new(w).color(WARM)); }
-            for x in &f.setups {
-                ui.horizontal(|ui| {
-                    let used = f.used.as_ref() == Some(&x.name);
-                    cell(ui, 190.0, RichText::new(&x.name).font(bold(17.0)).color(if used { t.accent } else { t.text }));
-                    cell(ui, 80.0, RichText::new(x.shot.map_or(String::new(), |s| format!("{:.0} FPS", s.fps))).color(t.dim));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if s.ask.as_ref() == Some(&x.name) {
-                            if ui.button("Keep").clicked() { s.ask = None; }
-                            if ui.button(RichText::new("Delete").color(HOT)).clicked() { self.cmd(Cmd::SetupDelete { id: g.id.clone(), name: x.name.clone() }); s.ask = None; s.again(); }
-                        } else if cross(ui, t, &format!("Delete {}", x.name)).clicked() { s.ask = Some(x.name.clone()); }
-                        if used { ui.label(RichText::new("In use").color(t.accent)); }
-                        else if ui.add_enabled(!f.stop, Button::new(if playing { "Use and restart" } else { "Use" })).on_hover_text(if playing { "Save in your game first. Vanta closes it, sets this and starts it again." } else { "For the next start of the game" }).clicked() { self.cmd(Cmd::SetupUse { id: g.id.clone(), name: x.name.clone() }); s.again(); }
-                        ui.add(Label::new(RichText::new(x.text(4)).color(t.dim).size(13.5)).truncate());
-                    });
-                });
-            }
+            let saved = f.setups.iter().find(|x| s.pick == Pick::Saved(x.name.clone()));
+            if matches!(s.pick, Pick::Saved(_)) && saved.is_none() { (s.pick, s.at) = (Pick::Goal(Goal::Screen), None); }
+            let cap = f.profile.as_ref().and_then(|p| p.cap);
+            let typed = s.fps.trim().parse::<f32>().ok().filter(|v| (20.0..=500.0).contains(v)).unwrap_or(Goal::Screen.fps(f.hz, cap));
+            let fps = |k: &Pick| match k { Pick::Goal(g) => g.fps(f.hz, cap), Pick::Own => typed, Pick::Saved(_) => saved.map_or(0.0, |x| x.fps) };
+            let title = |k: &Pick| match k {
+                Pick::Goal(Goal::Screen) => format!("Match my screen, {:.0} FPS", fps(k)), Pick::Goal(Goal::Speed) => "Highest FPS, lowest delay".into(), Pick::Goal(Goal::Looks) => "Best picture, still playable".into(),
+                Pick::Own => "Custom".into(), Pick::Saved(n) => n.clone(),
+            };
+            let before = s.pick.clone();
             ui.horizontal(|ui| {
-                let e = field(ui, TextEdit::singleline(&mut s.name).hint_text(if f.setups.is_empty() { "Best picture" } else { "Highest FPS" }).char_limit(40).desired_width(190.0));
-                let ok = !s.name.trim().is_empty() && !f.stop;
-                let enter = e.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if ui.add_enabled(ok, Button::new("Save current settings")).clicked() || enter && ok { self.cmd(Cmd::SetupSave { id: g.id.clone(), name: std::mem::take(&mut s.name) }); s.again(); }
+                ComboBox::from_id_salt("setup").width(290.0).height(420.0).selected_text(title(&s.pick)).show_ui(ui, |ui| {
+                    for k in [Pick::Goal(Goal::Screen), Pick::Goal(Goal::Speed), Pick::Goal(Goal::Looks), Pick::Own] { let n = title(&k); ui.selectable_value(&mut s.pick, k, n); }
+                    if !f.setups.is_empty() { ui.separator(); }
+                    for x in &f.setups {
+                        let n = if f.used.as_ref() == Some(&x.name) { format!("{}  (in use)", x.name) } else { x.name.clone() };
+                        ui.selectable_value(&mut s.pick, Pick::Saved(x.name.clone()), n);
+                    }
+                });
+                if s.pick == Pick::Own {
+                    let e = field(ui, TextEdit::singleline(&mut s.fps).hint_text(format!("{:.0}", f.hz)).char_limit(3).desired_width(46.0));
+                    t.dim(ui, "FPS");
+                    // Typed: the list below is worked out anew for this speed.
+                    if e.changed() { s.at = None; }
+                }
+                if let Some(x) = saved {
+                    if s.ask.as_ref() == Some(&x.name) {
+                        if ui.button(RichText::new("Delete").color(HOT)).clicked() { self.cmd(Cmd::SetupDelete { id: g.id.clone(), name: x.name.clone() }); s.ask = None; s.again(); }
+                        if ui.button("Keep").clicked() { s.ask = None; }
+                    } else if cross(ui, t, &format!("Delete {}", x.name)).clicked() { s.ask = Some(x.name.clone()); }
+                }
             });
-            t.dim(ui, format!("Now: {}. Changes in the game's menu count once the game has saved them.", tune::read_text(now, 5)));
+            if s.pick != before {
+                // Custom starts from the list that was shown.
+                if s.pick != Pick::Own { s.at = None; }
+                s.ask = None;
+            }
+            // Looked up after the menu: the choice may have changed in this very frame.
+            let saved = f.setups.iter().find(|x| s.pick == Pick::Saved(x.name.clone()));
+            let goal = saved.map_or_else(|| fps(&s.pick), |x| x.fps);
+            if let Some(p) = &f.profile { self.values(ui, t, g, f, s, p, saved, goal, playing); }
+            if let Some(x) = saved { advice(ui, t, x); }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                field(ui, TextEdit::singleline(&mut s.wish).hint_text("Anything special? Like: keep shadows sharp").char_limit(200).desired_width(370.0));
+                let label = if asking { "Asking Gemini" } else { "Ask AI" };
+                if ui.add_enabled(d.live.asking.is_empty() && !s.asked, Button::new(RichText::new(label).font(bold(16.0)).color(t.accent))).on_hover_text("Reads player guides and asks Gemini for the best settings on this PC").clicked() {
+                    if self.cfg.gemini_key.is_empty() { self.say("Add your free Gemini key on the AI help page first."); } else {
+                        let (kind, fps) = match &s.pick { Pick::Goal(k) => (Some(*k), goal), Pick::Own => (None, goal), Pick::Saved(_) => (Some(Goal::Screen), Goal::Screen.fps(f.hz, cap)) };
+                        self.cmd(Cmd::SetupAsk { id: g.id.clone(), goal: kind, fps, wish: s.wish.trim().into() });
+                        (s.asked, s.seen, s.ended, s.since) = (true, false, None, crate::history::now());
+                    }
+                }
+            });
+            t.dim(ui, if asking { "This can take a minute. You can go on using Vanta.".to_string() } else { let k = match &s.pick { Pick::Saved(_) => Pick::Goal(Goal::Screen), k => k.clone() }; format!("The AI aims for \"{}\" and adds its list to the menu above as an AI preset.", if k == Pick::Own { format!("{goal:.0} FPS") } else { title(&k) }) });
         });
+        // Without this a finished answer would wait for the next look at the disk.
+        if s.asked { ui.ctx().request_repaint_after(Duration::from_millis(500)); if !asking && s.looked.is_some_and(|l| l.elapsed().as_secs_f32() > 1.0) { s.looked = None; } }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn values(&mut self, ui: &mut Ui, t: &Skin, g: &Game, f: &Found, s: &mut Shown, p: &Profile, saved: Option<&Setup>, goal: f32, playing: bool) {
+        let l = &p.ladders;
+        let known = f.base.as_ref().map(|b| (&b.0, b.1.as_slice()));
+        if s.at.as_ref().is_none_or(|a| a.len() != l.len()) {
+            s.at = Some(match (&s.pick, saved) {
+                (Pick::Goal(k), _) => tune::ready(l, known, goal, Some(*k), f.scale, None),
+                (Pick::Saved(_), Some(x)) => x.places(p),
+                _ => tune::ready(l, known, goal, None, f.scale, None),
+            });
+        }
+        let at = s.at.as_mut().unwrap();
+        ui.horizontal(|ui| match known {
+            Some((shot, base)) => {
+                let e = tune::expected(l, shot, base, at, f.scale);
+                ui.label(RichText::new(format!("About {e:.0} FPS")).font(bold(18.0)).color(if goal > 0.0 && e < goal * 0.93 { WARM } else { t.accent }));
+                t.dim(ui, format!("{}Worked out from {:.0} FPS measured {}.", if goal > 0.0 && e < goal * 0.93 { format!("The goal of {goal:.0} FPS is out of reach. ") } else { String::new() }, shot.fps, { let d = day_text(f.base.as_ref().unwrap().2); if d == "Today" || d == "Yesterday" { d.to_lowercase() } else { format!("on {d}") } }));
+            }
+            None => t.dim(ui, "A first guess. Play for a minute or more, and Vanta works these out from your real FPS."),
+        });
+        let mut edited = false;
+        let two = ui.available_width() > 760.0;
+        Grid::new("values").num_columns(if two { 4 } else { 2 }).spacing(vec2(14.0, 6.0)).show(ui, |ui| {
+            for (i, x) in l.iter().enumerate() {
+                let differs = at[i] != x.at;
+                let now = if x.sure { x.steps[x.at].label.as_str() } else { "Game default" };
+                cell(ui, 170.0, RichText::new(&x.name).color(if differs { t.text } else { t.dim })).on_hover_text(match saved.and_then(|s| s.why.iter().find(|w| w.0 == x.id)) { Some(w) => format!("Now: {now}\n{}", w.1), None => format!("Now: {now}") });
+                let show = if !differs && !x.sure { now } else { x.steps[at[i]].label.as_str() };
+                ComboBox::from_id_salt(("value", &x.id)).width(170.0).selected_text(RichText::new(show).color(if differs { t.accent } else { t.text })).show_ui(ui, |ui| for (n, k) in x.steps.iter().enumerate().rev() { edited |= ui.selectable_value(&mut at[i], n, &k.label).changed(); });
+                if !two || i % 2 == 1 { ui.end_row(); }
+            }
+        });
+        let same = l.iter().zip(at.iter()).all(|(x, a)| x.at == *a);
+        let values: Vec<(String, String)> = l.iter().zip(at.iter()).filter(|(x, a)| x.sure || x.at != **a).map(|(x, &a)| (x.id.clone(), x.steps[a].label.clone())).collect();
+        t.dim(ui, if same { "The game is set like this now." } else { "Coloured values differ from what the game has now. Point at a name to see the present value." });
+        if s.pick == Pick::Goal(Goal::Speed) { t.dim(ui, "For the lowest delay, also turn V-Sync and frame generation off in the game's menu, and NVIDIA Reflex on if it is there."); }
+        ui.horizontal(|ui| {
+            if ui.add_enabled_ui(!f.stop && !same, |ui| t.primary(ui, if playing { "Use and restart" } else { "Use" })).inner.on_hover_text(if playing { "Save in your game first. Vanta closes it, sets this and starts it again." } else { "For the next start of the game" }).clicked() {
+                // A saved setup also holds values without steps, so it is used as it is.
+                match &s.pick { Pick::Saved(n) => self.cmd(Cmd::SetupUse { id: g.id.clone(), name: n.clone() }), _ => self.cmd(Cmd::SetupApply { id: g.id.clone(), name: "Your setup".into(), values: values.clone(), fps: goal }) }
+                s.again();
+            }
+            ui.add_space(14.0);
+            let e = field(ui, TextEdit::singleline(&mut s.name).hint_text("Name").char_limit(40).desired_width(170.0));
+            let ok = !s.name.trim().is_empty() && !f.stop;
+            let enter = e.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.add_enabled(ok, Button::new("Save as setup")).clicked() || enter && ok {
+                let (id, name) = (g.id.clone(), std::mem::take(&mut s.name).trim().to_string());
+                // What the game has now is saved whole, with the FPS measured with it.
+                self.cmd(if same { Cmd::SetupSave { id, name } } else { Cmd::SetupKeep { id, name, values, fps: goal } });
+                s.again();
+            }
+        });
+        if edited { s.pick = Pick::Own; if s.fps.is_empty() && goal > 0.0 { s.fps = format!("{goal:.0}"); } }
     }
 
     fn copies(&mut self, ui: &mut Ui, t: &Skin, d: &Data, g: &Game, f: &Found, s: &mut Shown) {
@@ -145,6 +251,15 @@ impl App {
             if let Some(p) = f.saves.as_ref().filter(|_| s.dir.is_none()) { t.dim(ui, format!("Saves are in {}", p.display())); }
         });
     }
+}
+
+/// What an AI said besides the values Vanta can set.
+fn advice(ui: &mut Ui, t: &Skin, x: &Setup) {
+    if !x.tips.is_empty() {
+        ui.label(RichText::new("Set these in the game's own menu").font(bold(16.0)));
+        for k in &x.tips { ui.horizontal(|ui| { cell(ui, 190.0, &k.name); cell(ui, 190.0, RichText::new(&k.value).color(t.accent)); ui.add(Label::new(RichText::new(&k.why).color(t.dim).size(13.5)).truncate()); }); }
+    }
+    if !x.sources.is_empty() { ui.horizontal_wrapped(|ui| { t.dim(ui, "From:"); for (n, u) in x.sources.iter().take(3) { if ui.link(RichText::new(n).size(13.5)).clicked() && u.starts_with("https://") { let u = u.clone(); thread::spawn(move || win::shell_open(&u, "", false)); } } }); }
 }
 
 /// How often it stuttered and why, for a report or a game's page.

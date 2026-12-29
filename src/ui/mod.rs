@@ -81,7 +81,7 @@ pub struct App {
     pub chat: Arc<Mutex<Vec<(bool, String)>>>, pub asking: Arc<AtomicBool>, pub question: String, pub osd: Option<(TextureHandle, Instant)>, pub osd_fonts: Option<(ab_glyph::FontVec, ab_glyph::FontVec)>, pub more: bool,
     pub search: String, pub key: String, pub url: (String, String), pub report: Option<String>, pub compare: Option<String>, pub ask_delete: Option<String>,
     pub launchers: Vec<Game>, pub picker: Option<pages::Picker>, pub options: Option<String>, pub pick_for: pages::PickFor, pub rec: Option<usize>, pub ask_reset: bool,
-    pub account: account::Form, pub shelf: Shelf, pub infos: info::Infos, pub stage: game::Stage, pub pics: media::Pics, pub open: Option<String>, pub sort: pages::Sort, pub tuned: tune::Tuned, pub pad: pad::Pad, pub sizes: storage::Sizes, pub shown: more::Shown,
+    pub account: account::Form, pub shelf: Shelf, pub infos: info::Infos, pub stage: game::Stage, pub pics: media::Pics, pub open: Option<String>, pub sort: pages::Sort, pub tuned: tune::Tuned, pub pad: pad::Pad, pub sizes: storage::Sizes, pub shown: more::Shown, pub models: pages::Models,
 }
 
 pub fn run() {
@@ -117,7 +117,7 @@ impl App {
             fx: Default::default(), art: art::Art::new(ctx), picked: Default::default(), fast,
             hero: None, old_hero: None, chat: Default::default(), asking: Default::default(), question: String::new(), osd: None, osd_fonts: None, more: false,
             search: String::new(), key: String::new(), url: Default::default(), report: None, compare: None, ask_delete: None, launchers: crate::library::launchers(), picker: None, options: None, pick_for: pages::PickFor::Game, rec: None, ask_reset: false,
-            account: Default::default(), shelf: Shelf::default(), infos: Default::default(), stage: Default::default(), pics: Default::default(), open: None, sort: pages::Sort::Recent, tuned: Default::default(), pad: Default::default(), sizes: Default::default(), shown: Default::default() }
+            account: Default::default(), shelf: Shelf::default(), infos: Default::default(), stage: Default::default(), pics: Default::default(), open: None, sort: pages::Sort::Recent, tuned: Default::default(), pad: Default::default(), sizes: Default::default(), shown: Default::default(), models: Default::default() }
     }
     fn shelve(&mut self, d: &Data) {
         if self.page != Page::Past && self.open.is_none() { self.art.drop_past(); }

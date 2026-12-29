@@ -143,6 +143,7 @@ fn list(p: &Place, a: &Account, pass: &str) -> Result<Vec<Computer>, Fail> {
     }
 }
 
+pub fn windows_name() -> String { std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Computer".into()) }
 /// What this computer itself knows. Nothing that came from the account goes back into it.
 fn mine(games: &[Game], cfg: &Config) -> String {
     let h = History::here();
@@ -174,7 +175,8 @@ pub fn sync(games: &[Game], cfg: &Config) {
 }
 fn exchange(p: &Place, a: &mut Account, games: &[Game], cfg: &Config) -> Result<Vec<Computer>, Fail> {
     let key = pass(p, a)?;
-    let name: String = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Computer".into()).chars().take(60).collect();
+    // The other computers show the nickname too.
+    let name: String = cfg.computer_names.get(&this_computer()).cloned().unwrap_or_else(windows_name).chars().take(60).collect();
     let (record, settings) = (mine(games, cfg), cfg.portable().to_string());
     let mut h = DefaultHasher::new();
     (&name, &record, &settings).hash(&mut h);

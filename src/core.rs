@@ -11,7 +11,10 @@ pub enum Cmd {
     FlushDns, ReconnectWifi, Rescan, Setup, SetKey { key: String }, NewPhoneCode, Usb,
     Tune { ai: bool }, TuneApply, TuneBack, TuneRestart, TuneSwap, TuneOld, TuneKey, TuneHide, TuneReady, TuneStop, TuneUndo { id: String }, TuneChat, TuneAnswer { text: String },
     /// Graphics setups and save copies of one game.
-    SetupSave { id: String, name: String }, SetupUse { id: String, name: String }, SetupDelete { id: String, name: String }, SavesCopy { id: String }, SavesBack { id: String, stamp: String },
+    SetupSave { id: String, name: String }, SetupUse { id: String, name: String }, SetupDelete { id: String, name: String },
+    /// A list made in the window: id and value of each setting, and the FPS it aims for.
+    SetupApply { id: String, name: String, values: Vec<(String, String)>, fps: f32 }, SetupKeep { id: String, name: String, values: Vec<(String, String)>, fps: f32 },
+    SetupAsk { id: String, goal: Option<tune::Goal>, fps: f32, wish: String }, SavesCopy { id: String }, SavesBack { id: String, stamp: String },
     /// Only in the hidden test mode.
     TuneTry { shot: crate::tune::Shot, id: String, exe: String, ai: bool },
     DeleteReport { id: String }, DeleteClip { path: String },
@@ -174,6 +177,9 @@ impl Core {
             Cmd::TuneAnswer { text } => self.tune_answer(&text)?,
             Cmd::SetupSave { id, name } => self.setup_save(&id, &name)?,
             Cmd::SetupUse { id, name } => self.setup_use(&id, &name)?,
+            Cmd::SetupApply { id, name, values, fps } => self.setup_apply(&id, crate::known::Setup { name, fps, values: values.into_iter().map(|v| (v.0, String::new(), v.1)).collect(), ..Default::default() })?,
+            Cmd::SetupKeep { id, name, values, fps } => self.setup_keep(&id, &name, values, fps)?,
+            Cmd::SetupAsk { id, goal, fps, wish } => self.setup_ask(&id, goal, fps, &wish)?,
             Cmd::SetupDelete { id, name } => crate::known::delete(&id, &name)?,
             Cmd::SavesCopy { id } => { let g = self.game(&id)?; let new = self.copy_saves(&g, "")?; self.notify(if new { "Saves copied" } else { "The newest copy already has these saves" }); }
             Cmd::SavesBack { id, stamp } => {
@@ -273,6 +279,8 @@ impl Core {
 
     /// Opens a game its chosen way. A restart for tuning leaves gaming mode as it is.
     pub(crate) fn start_game(self: &Arc<Self>, id: &str, gaming: bool) -> Result<(), String> {
+        // Hidden tests may only start their stand-in, whatever a simulated press hits.
+        if std::env::var_os("VANTA_SNAP").is_some() && !self.game(id)?.exe.ends_with("VantaDummy.exe") { return Err("Not in a test.".into()); }
         let g = self.games.read().unwrap().iter().find(|g| g.id == id).cloned().ok_or("Game not found. Rescan the library.")?;
         let cfg = self.config();
         let mut launchers = library::launchers();
@@ -577,14 +585,15 @@ impl Core {
     /// After a game: its FPS goes into the history, its saves are copied.
     fn after(self: &Arc<Self>, g: Game, exe: String, start: i64, r: &analysis::Report) {
         trend::add(&g, &exe, start, r);
-        if !self.config().save_backup { return; }
+        let shot = tune::Shot::from(r);
         let c = self.clone();
         thread::spawn(move || {
             // Some games still write for a moment after their window is gone.
             thread::sleep(Duration::from_secs(5));
             // Not finding a folder is no reason to interrupt: the game's page says so.
+            if let Some(p) = c.settings_of(&g, &exe) { crate::known::ended(&g.id, &p, shot); }
             let cfg = c.config();
-            if saves::find(&g, &exe, &cfg).is_some() && let Err(e) = c.copy_saves(&g, &exe) {
+            if cfg.save_backup && saves::find(&g, &exe, &cfg).is_some() && let Err(e) = c.copy_saves(&g, &exe) {
                 // The same trouble is told once, not after every session.
                 static TOLD: Mutex<Vec<String>> = Mutex::new(vec![]);
                 let mut told = TOLD.lock().unwrap();
@@ -599,6 +608,7 @@ impl Core {
         let c = self.clone();
         thread::spawn(move || if let Some(p) = c.settings_of(&g, &exe) {
             let (k, news) = crate::known::check(&g.id, &exe, &p);
+            crate::known::begin(&g.id, &p);
             if k.updated { tune::diary(&format!("{}: updated. {}", g.name, k.text().unwrap_or("The settings file still fits.".into()))); }
             if news && let Some(s) = k.text() { c.say_on_screen(if k.stop { "Game updated: Vanta does not know its settings file any more" } else { "Game updated: some settings are gone from its file" }, false); c.notify(format!("{}: {s}", g.name)); }
         });

@@ -461,6 +461,10 @@ pub fn protected(g: &Game) -> bool {
 #[serde(default)]
 pub struct Shot { pub fps: f32, pub low1: f32, pub cpu: f32, pub core: f32, pub gpu: Option<f32>, pub vram: Option<f32>, pub vram_total: Option<f32> }
 
+impl From<&crate::analysis::Report> for Shot {
+    fn from(r: &crate::analysis::Report) -> Self { Self { fps: r.fps, low1: r.low1, cpu: r.cpu, core: r.core, gpu: r.gpu, vram: r.vram_max, vram_total: r.vram_total } }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Need { /// Frames must get this much cheaper for the graphics card. Below 1 there is room to spare.
     Card(f32), /// The processor is what is slow.
@@ -541,6 +545,82 @@ pub fn choose(l: &[Ladder], s: &Shot, target: f32, scale: f32) -> (Vec<usize>, f
 pub fn effect(l: &[Ladder], at: &[usize], scale: f32) -> f32 {
     let cost = |l: &Ladder, i: usize| 1.0 - (l.share(i, false) * scale).min(0.6);
     l.iter().zip(at).map(|(l, &a)| if a < l.at { (a + 1..=l.at).map(|i| 1.0 / cost(l, i)).product::<f32>() } else { (l.at + 1..=a).map(|i| cost(l, i)).product() }).product()
+}
+
+/// What a ready-made setup is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Goal { /// As fast as the screen shows, with the best picture that allows.
+    #[default] Screen, /// Far above the screen's speed, for the lowest delay.
+    Speed, /// The best picture that still plays well.
+    Looks }
+impl Goal {
+    pub fn fps(self, screen: f32, cap: Option<f32>) -> f32 {
+        let s = if screen >= 30.0 { screen } else { 60.0 };
+        let t = match self { Self::Screen => s, Self::Speed => (s * 2.0).clamp(144.0, 360.0), Self::Looks => s.min(50.0) };
+        cap.map_or(t, |c| t.min(c))
+    }
+}
+
+/// The FPS to expect with the settings at these places, from a session measured at `base`.
+pub fn expected(l: &[Ladder], s: &Shot, base: &[usize], at: &[usize], scale: f32) -> f32 {
+    let ratio = |cpu: bool| -> f32 { l.iter().zip(base).zip(at).map(|((l, &b), &a)| {
+        let cost = |i: usize| 1.0 - (l.share(i, cpu) * scale).min(0.6);
+        if a < b { (a + 1..=b).map(|i| 1.0 / cost(i)).product::<f32>() } else { (b + 1..=a).map(cost).product() }
+    }).product() };
+    let g = s.gpu.unwrap_or(95.0);
+    let card = s.fps * (95.0 / g.clamp(20.0, 95.0)) * ratio(false);
+    if g < 90.0 && (s.cpu >= 85.0 || s.core >= 92.0) { card.min(s.fps * ratio(true)) } else { card }
+}
+/// The highest places worth trying on this PC.
+pub fn highest(l: &[Ladder], s: Option<&Shot>, base: &[usize]) -> Vec<usize> {
+    let room = s.is_some_and(|s| s.vram.zip(s.vram_total).is_some_and(|(u, t)| t >= 7.5 && u / t < 0.8));
+    // What the file does not tell may already be at its highest, and a newer DLSS model is not always better.
+    l.iter().zip(base).map(|(x, &b)| if !x.sure || x.kind == Kind::Model || x.id == RECONSTRUCTION || x.kind == Kind::Textures && !room { b } else { x.steps.len() - 1 }).collect()
+}
+/// The last step down often saves more than needed. What is left over goes back into the picture.
+pub fn refill(l: &[Ladder], s: &Shot, base: &[usize], mut at: Vec<usize>, scale: f32, want: f32, top: &[usize]) -> Vec<usize> {
+    loop {
+        let best = (0..l.len()).filter(|&i| at[i] < top[i] && l[i].kind != Kind::Textures).filter(|&i| { let mut a = at.clone(); a[i] += 1; expected(l, s, base, &a, scale) >= want })
+            .max_by(|&a, &b| { let worth = |i: usize| l[i].kind.cost().2 * (1.0 + 0.7 * (l[i].steps.len() - 2 - at[i]) as f32); worth(a).total_cmp(&worth(b)) });
+        let Some(i) = best else { return at };
+        at[i] += 1;
+    }
+}
+/// Starts from the best picture and takes away what costs the most for the least, until the goal is met.
+/// `most` is where to start instead, such as an AI's choice. `deep` allows the lowest steps too.
+pub fn ready(l: &[Ladder], known: Option<(&Shot, &[usize])>, fps: f32, goal: Option<Goal>, scale: f32, most: Option<&[usize]>) -> Vec<usize> {
+    let start: Vec<usize> = known.map_or_else(|| l.iter().map(|x| x.at).collect(), |k| k.1.to_vec());
+    let mut at: Vec<usize> = most.map_or_else(|| highest(l, known.map(|k| k.0), &start), <[usize]>::to_vec);
+    let top = at.clone();
+    let Some((s, base)) = known else {
+        // Never measured: steps by feel, until a session tells more.
+        for (x, a) in l.iter().zip(&mut at).filter(|(x, _)| x.sure && x.kind != Kind::Textures && x.kind != Kind::Model) {
+            *a = match goal { Some(Goal::Looks) => *a, Some(Goal::Speed) => x.floor.min(*a), _ => (*a).saturating_sub((x.kind.cost().0 >= 0.05) as usize).max(x.floor.min(*a)) };
+        }
+        return at;
+    };
+    if s.vram.zip(s.vram_total).is_some_and(|(u, t)| u / t.max(0.1) > 0.95) { for (x, a) in l.iter().zip(&mut at).filter(|(x, _)| x.kind == Kind::Textures) { *a = (*a).min(x.at.saturating_sub(1).max(x.floor)); } }
+    let want = if goal == Some(Goal::Speed) { fps } else {
+        // Heavier scenes need a reserve, more so where the game was seen to dip.
+        let dips = if s.low1 > 0.0 && s.gpu.is_some_and(|g| g >= 90.0) { (LOWS * s.fps / s.low1).clamp(1.0, 1.12) } else { 1.0 };
+        fps * dips.max(1.05)
+    };
+    for deep in [false, true] {
+        if deep && goal != Some(Goal::Speed) { break; }
+        loop {
+            let now = expected(l, s, base, &at, scale);
+            if now >= want { return refill(l, s, base, at, scale, want, &top); }
+            let next = (0..l.len()).filter(|&i| at[i] > if deep && l[i].kind != Kind::Upscale { 0 } else { l[i].floor.min(at[i]) } && l[i].kind != Kind::Textures).filter_map(|i| {
+                let mut a = at.clone();
+                a[i] -= 1;
+                let gain = expected(l, s, base, &a, scale) / now - 1.0;
+                (gain > 0.004).then(|| (i, l[i].kind.cost().2 * (1.0 + 0.7 * (l[i].steps.len() - 1 - at[i]) as f32) / gain))
+            }).min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((i, _)) = next else { break };
+            at[i] -= 1;
+        }
+    }
+    at
 }
 
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
@@ -973,6 +1053,33 @@ mod tests {
         let p = unreal_doc("3");
         let s = Shot { vram: Some(7.9), vram_total: Some(8.0), ..shot(74.0, Some(90.0)) };
         assert_eq!(choose(&p.ladders, &s, 74.0, 1.0).0[p.ladders.iter().position(|l| l.name == "Textures").unwrap()], 2);
+    }
+    #[test]
+    fn ready_setups_fit_their_goal() {
+        let l = sample_profile("High", true).ladders;
+        let base: Vec<usize> = l.iter().map(|x| x.at).collect();
+        let s = Shot { fps: 70.0, low1: 56.0, cpu: 40.0, core: 60.0, gpu: Some(98.0), vram: Some(5.0), vram_total: Some(12.0) };
+        assert!((expected(&l, &s, &base, &base, 1.0) - 70.0).abs() < 0.1);
+        let make = |g: Goal| { let at = ready(&l, Some((&s, &base)), g.fps(74.0, None), Some(g), 1.0, None); (expected(&l, &s, &base, &at, 1.0), at.iter().sum::<usize>(), at) };
+        let (screen, speed, looks) = (make(Goal::Screen), make(Goal::Speed), make(Goal::Looks));
+        assert!(screen.0 >= 74.0 && screen.0 < 90.0, "{screen:?}");
+        assert!(speed.0 > screen.0 && speed.1 < screen.1, "{speed:?}");
+        assert!(looks.0 >= 50.0 && looks.1 >= screen.1, "{looks:?}");
+        // Without a session the order still holds.
+        let blind = |g: Goal| ready(&l, None, 74.0, Some(g), 1.0, None).iter().sum::<usize>();
+        assert!(blind(Goal::Speed) < blind(Goal::Screen) && blind(Goal::Screen) < blind(Goal::Looks));
+        // An AI's list is only ever lowered to reach the goal.
+        let top: Vec<usize> = l.iter().map(|x| x.steps.len() - 1).collect();
+        let at = ready(&l, Some((&s, &base)), 74.0, None, 1.0, Some(&top));
+        assert!(at.iter().zip(&top).all(|(a, t)| a <= t) && expected(&l, &s, &base, &at, 1.0) >= 74.0);
+        // Speed nobody asked for goes back into the picture.
+        let low: Vec<usize> = l.iter().map(|x| x.floor).collect();
+        let up = refill(&l, &s, &base, low.clone(), 1.0, 80.0, &highest(&l, Some(&s), &base));
+        assert!(up.iter().sum::<usize>() > low.iter().sum::<usize>() && expected(&l, &s, &base, &up, 1.0) >= 80.0);
+        // A processor at its limit is not helped by a faster card.
+        let c = Shot { gpu: Some(60.0), core: 99.0, ..s };
+        let none: Vec<usize> = l.iter().map(|x| if x.kind.cost().1 > 0.0 { x.at } else { 0 }).collect();
+        assert!((expected(&l, &c, &base, &none, 1.0) - 70.0).abs() < 0.1);
     }
     #[test]
     fn limits_and_targets() {

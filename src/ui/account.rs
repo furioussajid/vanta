@@ -9,7 +9,8 @@ use std::{sync::mpsc, thread, time::{Duration, Instant}};
 enum Ask { #[default] Nothing, Use(String), Forget(String), Delete }
 #[derive(Default)]
 pub struct Form {
-    new: bool, name: String, email: String, password: String, ask: Ask,
+    new: bool, name: String, email: String, password: String, ask: Ask, /// Id and new name of the computer being renamed.
+    rename: Option<(String, String)>,
     busy: Option<mpsc::Receiver<Result<String, String>>>, said: Option<Result<String, String>>,
     /// Read from disk about once a second.
     known: Option<(Instant, Option<Account>, Vec<Computer>, String)>,
@@ -87,7 +88,24 @@ impl App {
             for c in computers {
                 let here = c.id == me;
                 ui.horizontal(|ui| {
-                    cell(ui, 210.0, RichText::new(&c.name).font(bold(17.0)));
+                    if self.account.rename.as_ref().is_some_and(|r| r.0 == c.id) {
+                        let name = &mut self.account.rename.as_mut().unwrap().1;
+                        let e = field(ui, TextEdit::singleline(name).hint_text(if here { cloud::windows_name() } else { c.name.clone() }).char_limit(40).desired_width(196.0));
+                        let done = e.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Save").clicked() || done {
+                            let name = self.account.rename.take().unwrap().1.trim().to_string();
+                            if name.is_empty() { self.cfg.computer_names.remove(&c.id); } else { self.cfg.computer_names.insert(c.id.clone(), name); }
+                            // In this order: the new name has to be known before it is sent.
+                            let _ = self.tx.send(Post::Config(Box::new(self.cfg.clone())));
+                            if here { let _ = self.tx.send(Post::Cmd(Cmd::Sync)); }
+                        }
+                        if ui.button("Cancel").clicked() { self.account.rename = None; }
+                        return;
+                    }
+                    let nick = self.cfg.computer_names.get(&c.id).cloned();
+                    let real = if here { cloud::windows_name() } else { c.name.clone() };
+                    cell(ui, 210.0, RichText::new(nick.as_ref().unwrap_or(&real)).font(bold(17.0))).on_hover_text(&real);
+                    if ui.button("Rename").on_hover_text(if here { "A nickname that your other computers show too" } else { "A nickname, shown on this computer" }).clicked() { self.account.rename = Some((c.id.clone(), nick.clone().unwrap_or_default())); }
                     cell(ui, 190.0, RichText::new(if here { "This computer".to_string() } else { when(c.at) }).color(if here { t.accent } else { t.dim }));
                     if here { return; }
                     match self.account.ask.clone() {

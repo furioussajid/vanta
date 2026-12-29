@@ -215,6 +215,22 @@ pub fn reg_qword(path: &str, name: &str) -> Option<u64> {
     (r == 0 && n == 8).then_some(v)
 }
 
+/// The real rate of a screen, rounded down: 74.97 Hz shows 74 whole pictures a second, while the usual question answers 75.
+fn exact_hz(name: &[u16; 32]) -> Option<f32> {
+    use windows_sys::Win32::Devices::Display::*;
+    unsafe {
+        let (mut np, mut nm) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != 0 { return None; }
+        let (mut p, mut m) = (vec![std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>(); np as usize], vec![std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>(); nm as usize]);
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, p.as_mut_ptr(), &mut nm, m.as_mut_ptr(), null_mut()) != 0 { return None; }
+        p.iter().take(np as usize).find_map(|x| {
+            let mut n: DISPLAYCONFIG_SOURCE_DEVICE_NAME = std::mem::zeroed();
+            n.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32, adapterId: x.sourceInfo.adapterId, id: x.sourceInfo.id };
+            let r = x.targetInfo.refreshRate;
+            (DisplayConfigGetDeviceInfo(&mut n.header) == 0 && n.viewGdiDeviceName == *name && r.Denominator > 0).then(|| (r.Numerator as f32 / r.Denominator as f32 + 0.005).floor())
+        }).filter(|h| *h >= 20.0)
+    }
+}
 /// How often the screen showing this program's window is redrawn, per second. 0 if unknown.
 pub fn screen_hz(pid: u32) -> f32 {
     use windows_sys::Win32::Graphics::Gdi::*;
@@ -225,6 +241,7 @@ pub fn screen_hz(pid: u32) -> f32 {
         let mut d: DEVMODEW = std::mem::zeroed();
         d.dmSize = size_of::<DEVMODEW>() as u16;
         if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY), &mut m as *mut _ as *mut MONITORINFO) == 0 || EnumDisplaySettingsW(m.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut d) == 0 { return 0.0; }
+        if let Some(hz) = exact_hz(&m.szDevice) { return hz; }
         // 1 stands for "the screen's own speed".
         if d.dmDisplayFrequency > 1 { d.dmDisplayFrequency as f32 } else { 0.0 }
     }

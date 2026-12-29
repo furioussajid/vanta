@@ -32,5 +32,7 @@ pub struct Live {
     pub reports_rev: u32,
     pub clips_rev: u32,
     pub tune: Tuning,
+    /// The game an AI is making a setup for, by id.
+    pub asking: String,
     pub update: Update,
 }
